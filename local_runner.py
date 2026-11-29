@@ -79,10 +79,13 @@ def _http_json(
     url: str,
     payload: dict[str, Any] | None = None,
     timeout: float = 300.0,
+    api_key: str | None = None,
 ) -> dict[str, Any]:
     """Perform a GET (payload=None) or POST JSON request using stdlib urllib."""
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         url, data=data, headers=headers, method="POST" if payload is not None else "GET"
     )
@@ -115,8 +118,10 @@ def _generate_ollama(
     temperature: float,
     max_tokens: int,
     stream: bool = True,
+    num_ctx: int = 16384,
 ) -> str:
     url = f"{base_url.rstrip('/')}/api/chat"
+    effective_num_ctx = max(4096, min(32768, num_ctx))
     payload = {
         "model": model,
         "messages": messages,
@@ -126,7 +131,7 @@ def _generate_ollama(
             "temperature": temperature,
             "top_p": 0.9,
             "top_k": 40,
-            "num_ctx": 8192,
+            "num_ctx": effective_num_ctx,
             "num_predict": max_tokens,
         },
     }
@@ -158,10 +163,10 @@ def _generate_ollama(
     return strip_thinking("".join(chunks))
 
 
-def _check_openai(base_url: str, model: str) -> int:
+def _check_openai(base_url: str, model: str, api_key: str | None = None) -> int:
     v1 = _normalize_openai_v1(base_url)
     try:
-        data = _http_json(f"{v1}/models", timeout=5.0)
+        data = _http_json(f"{v1}/models", timeout=5.0, api_key=api_key)
     except Exception as exc:
         print(f"[openai] NOT READY at {v1}: {exc}", file=sys.stderr)
         return 1
@@ -176,6 +181,7 @@ def _generate_openai(
     messages: list[dict[str, str]],
     temperature: float,
     max_tokens: int,
+    api_key: str | None = None,
 ) -> str:
     v1 = _normalize_openai_v1(base_url)
     url = f"{v1}/chat/completions"
@@ -187,11 +193,11 @@ def _generate_openai(
         "chat_template_kwargs": {"enable_thinking": False},
     }
     try:
-        data = _http_json(url, payload=payload, timeout=600.0)
+        data = _http_json(url, payload=payload, timeout=600.0, api_key=api_key)
     except urllib.error.HTTPError as exc:
         if exc.code in (400, 422):
             payload.pop("chat_template_kwargs", None)
-            data = _http_json(url, payload=payload, timeout=600.0)
+            data = _http_json(url, payload=payload, timeout=600.0, api_key=api_key)
         else:
             raise
     content = data["choices"][0]["message"]["content"]
@@ -344,13 +350,23 @@ def _run_generation(
     temperature: float,
     max_tokens: int,
     stream: bool,
+    num_ctx: int = 16384,
+    api_key: str | None = None,
 ) -> str:
     if backend == "ollama":
         return _generate_ollama(
-            base_url, model, messages, temperature, max_tokens, stream=stream
+            base_url,
+            model,
+            messages,
+            temperature,
+            max_tokens,
+            stream=stream,
+            num_ctx=num_ctx,
         )
     if backend == "openai":
-        return _generate_openai(base_url, model, messages, temperature, max_tokens)
+        return _generate_openai(
+            base_url, model, messages, temperature, max_tokens, api_key=api_key
+        )
     if backend == "hf":
         assert hf_runner is not None
         return hf_runner.generate(messages, temperature, max_tokens)
@@ -366,6 +382,8 @@ def _eval_validation_set(
     hf_runner: _HFRunner | None,
     temperature: float,
     max_tokens: int,
+    num_ctx: int = 16384,
+    api_key: str | None = None,
 ) -> int:
     path = Path(jsonl_path)
     if not path.exists():
@@ -398,7 +416,16 @@ def _eval_validation_set(
 
         t0 = time.perf_counter()
         output = _run_generation(
-            backend, model, base_url, hf_runner, prompt_msgs, temperature, max_tokens, stream=False
+            backend,
+            model,
+            base_url,
+            hf_runner,
+            prompt_msgs,
+            temperature,
+            max_tokens,
+            stream=False,
+            num_ctx=num_ctx,
+            api_key=api_key,
         )
         elapsed = time.perf_counter() - t0
         timings.append(elapsed)
@@ -441,6 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-path", default=None, help="HF model directory or repo ID.")
     parser.add_argument("--adapter-path", default=None, help="Optional PEFT LoRA adapter path for hf.")
     parser.add_argument("--base-url", default=None, help="Server URL for ollama or openai.")
+    parser.add_argument("--api-key", default=None, help="Optional API key for OpenAI-compatible backend.")
     parser.add_argument("--check", action="store_true", help="Probe backend readiness and exit.")
 
     parser.add_argument("--topic", default=None, help="Exam topic.")
@@ -453,7 +481,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--instructions", default=None, help="Optional custom instructions.")
     parser.add_argument("--show-bloom", action="store_true", help="Include Bloom labels on student sheet.")
     parser.add_argument("--temperature", type=float, default=0.6, help="Sampling temperature (default: 0.6).")
-    parser.add_argument("--max-tokens", type=int, default=2048, help="Max generated tokens (default: 2048).")
+    parser.add_argument("--max-tokens", type=int, default=8192, help="Max generated tokens (default: 8192).")
+    parser.add_argument("--num-ctx", type=int, default=16384, help="Ollama context window (default: 16384, range: 4096..32768).")
     parser.add_argument("--save-dir", default=None, help="Directory to save <slug>_student.md and <slug>_key.md.")
     parser.add_argument("--validate", action="store_true", help="Run validate_record on generated output.")
 
@@ -480,7 +509,7 @@ def main() -> int:
         if args.backend == "ollama":
             return _check_ollama(base_url, model)
         if args.backend == "openai":
-            return _check_openai(base_url, model)
+            return _check_openai(base_url, model, api_key=args.api_key)
         return _check_hf(args.adapter_path)
 
     hf_runner: _HFRunner | None = None
@@ -499,6 +528,8 @@ def main() -> int:
             hf_runner,
             args.temperature,
             args.max_tokens,
+            num_ctx=args.num_ctx,
+            api_key=args.api_key,
         )
 
     if not args.topic:
@@ -531,6 +562,8 @@ def main() -> int:
         args.temperature,
         args.max_tokens,
         stream=(args.backend == "ollama"),
+        num_ctx=args.num_ctx,
+        api_key=args.api_key,
     )
     elapsed = time.perf_counter() - t0
     if args.backend != "ollama":

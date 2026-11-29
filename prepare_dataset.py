@@ -79,14 +79,20 @@ def _load_and_validate_shards() -> tuple[list[dict[str, Any]], dict[str, int]]:
 def _stratified_split(
     items: list[dict[str, Any]], seed: int = SEED
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not items:
+        return [], []
     rng = random.Random(seed)
     by_shard: dict[str, list[dict[str, Any]]] = {}
     for item in items:
         by_shard.setdefault(item["shard"], []).append(item)
 
-    # Pick 10 validation records (~10% of 96): 1 per shard (8) + 1 extra from 2 shards.
     shards_sorted = sorted(by_shard.keys())
-    extra_shards = set(rng.sample(shards_sorted, k=min(2, len(shards_sorted))))
+    n_shards = len(shards_sorted)
+    target_val = max(1, round(len(items) * 0.10))
+
+    base_per_shard = target_val // n_shards
+    remainder = target_val % n_shards
+    extra_shards = set(rng.sample(shards_sorted, k=remainder)) if remainder else set()
 
     val_items: list[dict[str, Any]] = []
     train_items: list[dict[str, Any]] = []
@@ -94,9 +100,8 @@ def _stratified_split(
     for shard in shards_sorted:
         group = list(by_shard[shard])
         rng.shuffle(group)
-        k = 2 if shard in extra_shards else 1
-        # Keep pure shuffled order per shard so val represents the corpus distribution
-        # (~2-3 with_ref, ~2-3 EN, all shards/levels covered).
+        k = min(len(group), base_per_shard + (1 if shard in extra_shards else 0))
+        # Keep pure shuffled order per shard so val represents the corpus distribution.
         val_items.extend(group[:k])
         train_items.extend(group[k:])
 

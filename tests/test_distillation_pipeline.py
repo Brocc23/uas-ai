@@ -214,13 +214,54 @@ class TestValidateDataset(unittest.TestCase):
             student_body="1. " + ("x" * (validate_dataset.MAX_RECORD_CHARS + 100)) + "\nA. 1\nB. 2\nC. 3\nD. 4\nE. 5",
         )
         errors, _, _ = validate_dataset.validate_record(rec)
-        self.assertTrue(any("11500" in e or "char" in e.lower() or "length" in e.lower() for e in errors))
+        self.assertEqual(validate_dataset.MAX_RECORD_CHARS, 48000)
+        self.assertTrue(any("48000" in e or "char" in e.lower() or "length" in e.lower() for e in errors))
+
+    def test_latex_validation_rules(self) -> None:
+        # Errors on \(...\) and \[...\] and unbalanced $/$$
+        bad_delims = _make_valid_record(
+            level="SMA",
+            student_body=r"1. Solve \(x^2 = 4\) and \[y = 2\]." + "\nA. 1\nB. 2\nC. 3\nD. 4\nE. 5",
+        )
+        errors, _, _ = validate_dataset.validate_record(bad_delims)
+        self.assertTrue(any("latex" in e.lower() or "delimiter" in e.lower() or "\\(" in e for e in errors))
+
+        unbalanced = _make_valid_record(
+            level="SMA",
+            student_body="1. Solve $x^2 = 4.\nA. 1\nB. 2\nC. 3\nD. 4\nE. 5",
+        )
+        errors_unbal, _, _ = validate_dataset.validate_record(unbalanced)
+        self.assertTrue(any("unbalanced" in e.lower() or "$" in e for e in errors_unbal))
+
+        # Ignores \$ currency and code blocks
+        valid_currency_and_code = _make_valid_record(
+            level="SMA",
+            student_body=(
+                r"1. Price is \$50 and `\(not_latex\)`."
+                "\n```python\n"
+                r'expr = "$unbalanced"'
+                "\n```\n"
+                "A. 1\nB. 2\nC. 3\nD. 4\nE. 5"
+            ),
+        )
+        errors_ok, warnings_ok, _ = validate_dataset.validate_record(valid_currency_and_code)
+        self.assertEqual(errors_ok, [])
+        self.assertEqual(warnings_ok, [])
+
+        # Warning on raw ASCII powers x^2 outside LaTeX
+        raw_power = _make_valid_record(
+            level="SMA",
+            student_body="1. Simplify x^2 + 1.\nA. 1\nB. 2\nC. 3\nD. 4\nE. 5",
+        )
+        errors_pow, warnings_pow, _ = validate_dataset.validate_record(raw_power)
+        self.assertEqual(errors_pow, [])
+        self.assertTrue(any("x^2" in w or "power" in w.lower() or "latex" in w.lower() for w in warnings_pow))
 
     def test_validate_actual_datasets(self) -> None:
         expected = [
-            (ROOT / "dataset_exam_generator.jsonl", 96),
-            (ROOT / "dataset_train.jsonl", 86),
-            (ROOT / "dataset_val.jsonl", 10),
+            (ROOT / "dataset_exam_generator.jsonl", 156),
+            (ROOT / "dataset_train.jsonl", 140),
+            (ROOT / "dataset_val.jsonl", 16),
         ]
         for path, count in expected:
             self.assertTrue(path.exists(), f"Missing dataset file: {path}")
@@ -233,7 +274,7 @@ class TestValidateDataset(unittest.TestCase):
 class TestPrepareDataset(unittest.TestCase):
     def test_shards_and_no_train_val_overlap(self) -> None:
         shards = sorted((ROOT / "data_batches").glob("*.jsonl"))
-        self.assertEqual(len(shards), 8)
+        self.assertEqual(len(shards), 13)
 
         def load_prompts(path: Path) -> list[str]:
             prompts = []
@@ -246,8 +287,8 @@ class TestPrepareDataset(unittest.TestCase):
 
         train_prompts = load_prompts(ROOT / "dataset_train.jsonl")
         val_prompts = load_prompts(ROOT / "dataset_val.jsonl")
-        self.assertEqual(len(train_prompts), 86)
-        self.assertEqual(len(val_prompts), 10)
+        self.assertEqual(len(train_prompts), 140)
+        self.assertEqual(len(val_prompts), 16)
         self.assertEqual(set(train_prompts) & set(val_prompts), set())
 
 
@@ -336,10 +377,12 @@ class TestLocalRunner(unittest.TestCase):
 
     def test_openai_backend_400_fallback_mocked(self) -> None:
         calls: list[dict] = []
+        seen_headers: list[dict[str, str]] = []
 
         def fake_urlopen(req, timeout=600.0):
             payload = json.loads(req.data.decode("utf-8"))
             calls.append(payload)
+            seen_headers.append({k.lower(): v for k, v in req.header_items()})
             if "chat_template_kwargs" in payload:
                 raise urllib.error.HTTPError(
                     req.full_url, 400, "Bad Request", {}, io.BytesIO(b"unsupported")
@@ -356,11 +399,51 @@ class TestLocalRunner(unittest.TestCase):
                 messages=[{"role": "user", "content": "hi"}],
                 temperature=0.6,
                 max_tokens=512,
+                api_key="sk-runner-key",
             )
         self.assertEqual(len(calls), 2)
         self.assertIn("chat_template_kwargs", calls[0])
         self.assertNotIn("chat_template_kwargs", calls[1])
+        self.assertEqual(seen_headers[0].get("authorization"), "Bearer sk-runner-key")
         self.assertIn("<<<STUDENT_SHEET>>>", out)
+
+    def test_num_ctx_cli_flag_and_default(self) -> None:
+        rec = _make_valid_record(level="SMA")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            val_path = Path(tmpdir) / "val.jsonl"
+            val_path.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+            mock_assistant = rec["messages"][2]["content"]
+
+            with patch("local_runner._generate_ollama", return_value=mock_assistant) as mock_gen:
+                with patch.object(
+                    sys,
+                    "argv",
+                    ["local_runner.py", "--backend", "ollama", "--eval-val", str(val_path), "--limit", "1"],
+                ):
+                    rc = local_runner.main()
+                self.assertEqual(rc, 0)
+                self.assertEqual(mock_gen.call_args.kwargs.get("num_ctx"), 16384)
+
+            for ctx_val in (4096, 16384):
+                with patch("local_runner._generate_ollama", return_value=mock_assistant) as mock_gen:
+                    with patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "local_runner.py",
+                            "--backend",
+                            "ollama",
+                            "--eval-val",
+                            str(val_path),
+                            "--limit",
+                            "1",
+                            "--num-ctx",
+                            str(ctx_val),
+                        ],
+                    ):
+                        rc = local_runner.main()
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(mock_gen.call_args.kwargs.get("num_ctx"), ctx_val)
 
     def test_eval_val_mocked_backend(self) -> None:
         rec = _make_valid_record(level="SMA")
@@ -397,8 +480,9 @@ class TestNotebookAndHygiene(unittest.TestCase):
             all_code_lines.append(src)
 
         joined = "\n".join(all_code_lines)
-        self.assertIn("unsloth/Qwen3.5-2B", joined)
-        self.assertIn("load_in_4bit = False", joined)
+        self.assertIn("unsloth/Qwen3.5-4B", joined)
+        self.assertIn("max_seq_length = 16384", joined)
+        self.assertIn("load_in_4bit = True", joined)
         self.assertIn("q4_k_m", joined)
         self.assertIn("<<<STUDENT_SHEET>>>", joined)
         self.assertIn("<<<ANSWER_KEY>>>", joined)

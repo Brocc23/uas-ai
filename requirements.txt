@@ -4,3 +4,4 @@ peft>=0.13.0
 accelerate>=1.0.0
 datasets>=3.0.0
 pypdf>=4.0.0
+streamlit>=1.35.0

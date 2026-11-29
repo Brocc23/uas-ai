@@ -26,7 +26,7 @@ from schema import (
     expected_mcq_option_count,
 )
 
-MAX_RECORD_CHARS = 11500
+MAX_RECORD_CHARS = 48000
 
 _THINK_TAG_RE = re.compile(r"<\s*/?\s*think\s*>", re.IGNORECASE)
 _STUDENT_BLOCK_RE = re.compile(
@@ -308,6 +308,54 @@ def _extract_answer_key_letters(answer_key: str) -> list[str]:
     return [letter for _, letter in sorted(letters_by_line, key=lambda x: x[0])]
 
 
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`]*`")
+_PAREN_BRACKET_LATEX_RE = re.compile(r"\\[\(\[\)\]]")
+_RAW_ASCII_POWER_RE = re.compile(r"(?<![\\$])\b[A-Za-z0-9_]+\^[A-Za-z0-9_]+\b")
+
+
+def _validate_latex(
+    text: str,
+    section_name: str,
+    prefix: str,
+    errors: list[str],
+    warnings: list[str],
+) -> None:
+    """Validate Markdown LaTeX delimiters and flag raw ASCII powers outside math/code."""
+    stripped = _FENCED_CODE_RE.sub(" ", text)
+    stripped = _INLINE_CODE_RE.sub(" ", stripped)
+
+    if _PAREN_BRACKET_LATEX_RE.search(stripped):
+        errors.append(
+            f"{prefix}{section_name} uses \\(...\\) or \\[...\\] LaTeX delimiters; "
+            "use $...$ or $$...$$ instead."
+        )
+
+    no_escaped_dollar = stripped.replace(r"\$", "")
+    if no_escaped_dollar.count("$$") % 2 != 0:
+        errors.append(
+            f"{prefix}{section_name} has unbalanced $$ display math delimiters."
+        )
+        no_display = no_escaped_dollar.replace("$$", " ")
+    else:
+        no_display = re.sub(r"\$\$.*?\$\$", " ", no_escaped_dollar, flags=re.DOTALL)
+
+    if no_display.count("$") % 2 != 0:
+        errors.append(
+            f"{prefix}{section_name} has unbalanced $ inline math delimiters "
+            "(escape literal currency as \\$)."
+        )
+        no_math = no_display.replace("$", " ")
+    else:
+        no_math = re.sub(r"\$[^$]*\$", " ", no_display)
+
+    if _RAW_ASCII_POWER_RE.search(no_math):
+        warnings.append(
+            f"{prefix}{section_name} contains raw ASCII power notation (e.g. x^2) "
+            "outside LaTeX math delimiters."
+        )
+
+
 def validate_record(
     record: Any, idx: int = 0
 ) -> tuple[list[str], list[str], dict[str, Any]]:
@@ -429,6 +477,9 @@ def validate_record(
         errors.append(f"{prefix}<<<ANSWER_KEY>>> section is empty.")
     if not student_sheet or not answer_key:
         return errors, warnings, stats
+
+    _validate_latex(student_sheet, "student_sheet", prefix, errors, warnings)
+    _validate_latex(answer_key, "answer_key", prefix, errors, warnings)
 
     # Extract user specifications
     level_label, expected_opts = _extract_level_from_user(user_msg)
