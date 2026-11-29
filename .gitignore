@@ -6,3 +6,4 @@ gguf_export/
 *.gguf
 .ipynb_checkpoints/
 test_outputs/
+Modelfile

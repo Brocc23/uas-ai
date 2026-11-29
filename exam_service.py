@@ -494,20 +494,23 @@ def build_and_validate_result(
     raw_output: str,
     elapsed_seconds: float,
 ) -> dict[str, Any]:
-    """Parse model output into sections and run canonical dataset validation."""
+    """Parse model output into sections, normalize LaTeX, and run canonical dataset validation."""
     parsed = parse_exam_output(raw_output)
+    student_sheet = normalize_latex_for_markdown(parsed["student_sheet"])
+    answer_key = normalize_latex_for_markdown(parsed["answer_key"])
+    raw_clean = normalize_latex_for_markdown(parsed["raw_clean"])
     record = {
         "messages": [
             {"role": "system", "content": CANONICAL_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
-            {"role": "assistant", "content": parsed["raw_clean"]},
+            {"role": "assistant", "content": raw_clean},
         ]
     }
     errors, warnings, stats = validate_record(record, idx=0)
     return {
-        "student_sheet": parsed["student_sheet"],
-        "answer_key": parsed["answer_key"],
-        "raw_clean": parsed["raw_clean"],
+        "student_sheet": student_sheet,
+        "answer_key": answer_key,
+        "raw_clean": raw_clean,
         "errors": errors,
         "warnings": warnings,
         "stats": stats,
