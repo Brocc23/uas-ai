@@ -377,8 +377,9 @@ def stream_ollama_chat(
         "think": False,
         "options": {
             "temperature": temperature,
-            "top_p": 0.9,
-            "top_k": 40,
+            "top_p": 0.85,
+            "top_k": 20,
+            "repeat_penalty": 1.05,
             "num_ctx": effective_num_ctx,
             "num_predict": num_predict,
         },

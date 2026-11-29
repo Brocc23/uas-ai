@@ -224,13 +224,12 @@ def _render_sidebar() -> dict[str, Any]:
             "Temperature",
             min_value=0.0,
             max_value=1.2,
-            value=0.6,
+            value=0.4,
             step=0.05,
             key="temperature_slider",
             help=(
-                "0.5-0.6 is recommended (matches Modelfile default). "
-                "Lower (0.3-0.4) is stricter for math/formatting; higher increases "
-                "variety but may cause drift on a 2B model."
+                "0.4 is recommended (matches Modelfile default) for accurate math and formatting; "
+                "higher increases variety but may cause drift on a small model."
             ),
         )
         unlimited_tokens = st.checkbox(

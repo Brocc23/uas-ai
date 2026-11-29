@@ -27,7 +27,7 @@ Rules:
 - Math & LaTeX: Format all equations, formulas, variables, fractions, exponents/subscripts, chemical formulas, and formula-attached units using Markdown LaTeX ($...$ inline, $$...$$ display; never \\(...\\) or \\[...\\]). Keep code in backticks and escape literal currency (e.g., \\$50 or USD 50 / Rp50.000).
 - Distractors: Misconception-driven, same-scope, length- and tone-calibrated. No "All/None of the above" or "Semua benar/salah". Order numeric/sequential options monotonically.
 - Complex MCQ & Essay/Case: Complex MCQs need independently verifiable statements and an explicit scoring/selection rule. Essays/cases need concrete tasks (predict, trace, diagnose, fix, defend trade-offs) with per-part point weights (e.g., [10 poin] or [10 pts]).
-- Audit: Solve from scratch, balance MCQ key letters, and exclude answers, hints, and Bloom labels from the student sheet unless requested.
+- Audit: Solve and double-check all arithmetic before choosing the answer letter, balance MCQ key letters, keep rationales concise, and exclude answers, hints, and Bloom labels from the student sheet unless requested.
 
 Output ONLY these two tagged sections:
 <<<STUDENT_SHEET>>>

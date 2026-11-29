@@ -68,7 +68,7 @@ PARAMETER stop "<|im_start|>"
 PARAMETER stop "<|im_end|>"
 PARAMETER stop "<|endoftext|>"
 PARAMETER num_ctx 4096
-PARAMETER temperature 0.6
+PARAMETER temperature 0.4
 PARAMETER top_p 0.85
 PARAMETER top_k 20
 PARAMETER repeat_penalty 1.05
@@ -129,8 +129,9 @@ def _generate_ollama(
         "think": False,
         "options": {
             "temperature": temperature,
-            "top_p": 0.9,
-            "top_k": 40,
+            "top_p": 0.85,
+            "top_k": 20,
+            "repeat_penalty": 1.05,
             "num_ctx": effective_num_ctx,
             "num_predict": max_tokens,
         },
@@ -480,7 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ref-file", default=None, help="Optional reference file (.txt, .md, .pdf).")
     parser.add_argument("--instructions", default=None, help="Optional custom instructions.")
     parser.add_argument("--show-bloom", action="store_true", help="Include Bloom labels on student sheet.")
-    parser.add_argument("--temperature", type=float, default=0.6, help="Sampling temperature (default: 0.6).")
+    parser.add_argument("--temperature", type=float, default=0.4, help="Sampling temperature (default: 0.4).")
     parser.add_argument("--max-tokens", type=int, default=8192, help="Max generated tokens (default: 8192).")
     parser.add_argument("--num-ctx", type=int, default=16384, help="Ollama context window (default: 16384, range: 4096..32768).")
     parser.add_argument("--save-dir", default=None, help="Directory to save <slug>_student.md and <slug>_key.md.")
@@ -578,8 +579,12 @@ def main() -> int:
         stu_path = out_dir / f"{slug}_student.md"
         key_path = out_dir / f"{slug}_key.md"
         stu_path.write_text(parsed["student_sheet"] or parsed["raw_clean"], encoding="utf-8")
-        key_path.write_text(parsed["answer_key"], encoding="utf-8")
-        print(f"Saved: {stu_path} and {key_path}", file=sys.stderr)
+        if parsed["answer_key"]:
+            key_path.write_text(parsed["answer_key"], encoding="utf-8")
+            print(f"Saved: {stu_path} and {key_path}", file=sys.stderr)
+        else:
+            print(f"Saved: {stu_path}", file=sys.stderr)
+            print(f"Warning: answer_key is empty; skipped writing {key_path}", file=sys.stderr)
 
     if args.validate:
         record = {
