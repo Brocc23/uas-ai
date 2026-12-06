@@ -257,6 +257,37 @@ class TestValidateDataset(unittest.TestCase):
         self.assertEqual(errors_pow, [])
         self.assertTrue(any("x^2" in w or "power" in w.lower() or "latex" in w.lower() for w in warnings_pow))
 
+    def test_c5_c6_format_gating_rules(self) -> None:
+        # C6 tag on an MCQ stem is forbidden
+        c6_mcq = _make_valid_record(
+            level="SMA",
+            student_body="1. [C6] Design a circuit.\nA. 1\nB. 2\nC. 3\nD. 4\nE. 5",
+        )
+        c6_mcq["messages"][1]["content"] = schema.build_user_prompt(
+            topic="Circuits",
+            education_level="SMA",
+            bloom_profile="C1-C6",
+            question_formats="MCQ",
+            num_questions=1,
+            language="en",
+            show_bloom_labels=True,
+        )
+        errors_c6, _, _ = validate_dataset.validate_record(c6_mcq)
+        self.assertTrue(any("C6" in e and "MCQ" in e for e in errors_c6))
+
+        # C5-C6 paired with MCQ-only format is forbidden
+        mcq_c5_c6 = _make_valid_record(level="SMA")
+        mcq_c5_c6["messages"][1]["content"] = schema.build_user_prompt(
+            topic="Termodinamika",
+            education_level="SMA",
+            bloom_profile="C5-C6",
+            question_formats="MCQ",
+            num_questions=1,
+            language="id",
+        )
+        errors_pair, _, _ = validate_dataset.validate_record(mcq_c5_c6)
+        self.assertTrue(any("C5-C6" in e for e in errors_pair))
+
     def test_validate_actual_datasets(self) -> None:
         expected = [
             (ROOT / "dataset_exam_generator.jsonl", 156),

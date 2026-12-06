@@ -51,6 +51,8 @@ _LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _BLOOM_TAG_RE = re.compile(
     r"(?i)(?:\(|\[)\s*C[1-6](?=(?:\)|\]|:|-|–|/|,|\s))|\blevel\s+bloom\b"
 )
+_C6_TAG_RE = re.compile(r"(?i)(?:\(|\[)\s*C6(?=(?:\)|\]|:|-|–|/|,|\s))")
+_C5_C6_PROFILE_RE = re.compile(r"(?i)\bC5\s*[-–]\s*C6\b")
 
 _FORBIDDEN_OPTION_RE = re.compile(
     r"(?i)\b(?:"
@@ -496,6 +498,15 @@ def validate_record(
             f"{prefix}Could not infer education level from user prompt for MCQ option count check."
         )
 
+    if (
+        not formats_info["has_essay"]
+        and (formats_info["has_std_mcq"] or formats_info["has_complex"])
+        and _C5_C6_PROFILE_RE.search(user_msg)
+    ):
+        errors.append(
+            f"{prefix}Bloom profile C5-C6 requires Essay, Case Study, or Mixed (C6 cannot be MCQ-only)."
+        )
+
     # Zero-leak checks in student_sheet
     for leak_name, leak_re in _LEAK_PATTERNS:
         if leak_re.search(student_sheet):
@@ -536,6 +547,12 @@ def validate_record(
         is_complex_block = bool(_COMPLEX_STEM_RE.search(stem)) or (
             formats_info["has_complex"] and not formats_info["has_std_mcq"]
         )
+
+        if _C6_TAG_RE.search(stem):
+            errors.append(
+                f"{prefix}MCQ #{block_idx} is tagged C6 (Create), which is forbidden on MCQ/Complex MCQ; "
+                "use Essay or Case Study for C6."
+            )
 
         if is_complex_block:
             complex_mcq_count += 1

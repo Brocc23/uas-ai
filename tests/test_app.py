@@ -248,6 +248,70 @@ class TestAppSmoke(unittest.TestCase):
             self.assertEqual(len(save_buttons), 1)
             self.assertTrue(save_buttons[0].disabled)
 
+    def test_c5_c6_format_bloom_guard_and_ui_blocking(self) -> None:
+        from streamlit.testing.v1 import AppTest
+        import app as app_mod
+
+        err, notice = app_mod.validate_format_bloom_combo("MCQ", "C5-C6")
+        self.assertIsNotNone(err)
+        self.assertIsNone(notice)
+
+        err_mix, notice_mix = app_mod.validate_format_bloom_combo("Mixed", "C5-C6")
+        self.assertIsNone(err_mix)
+        self.assertIsNone(notice_mix)
+
+        err_cap, notice_cap = app_mod.validate_format_bloom_combo("MCQ", "C1-C6")
+        self.assertIsNone(err_cap)
+        self.assertIsNotNone(notice_cap)
+
+        guided = app_mod._merge_bloom_format_guidance(None, "MCQ", "C1-C6", "id")
+        self.assertIsNotNone(guided)
+        self.assertIn("C4-C5", guided)
+
+        with mock.patch(
+            "exam_service.check_backend_status",
+            return_value={
+                "ready": True,
+                "url": "http://localhost:11434",
+                "models": ["qwen3.5-exam"],
+                "model_loaded": True,
+                "message": "ok",
+            },
+        ):
+            at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=15)
+            at.run()
+            self.assertFalse(at.exception)
+
+            at.selectbox(key="bloom_profile_select").set_value("C5-C6")
+            at.segmented_control(key="question_format_select").set_value("MCQ").run()
+            self.assertFalse(at.exception)
+            self.assertTrue(any("C5-C6" in e.value for e in at.error))
+            gen_btns = [b for b in at.button if b.label == "Generate Exam"]
+            self.assertEqual(len(gen_btns), 1)
+            self.assertTrue(gen_btns[0].disabled)
+
+            at.segmented_control(key="question_format_select").set_value("Mixed").run()
+            self.assertFalse(at.exception)
+            gen_btns = [b for b in at.button if b.label == "Generate Exam"]
+            self.assertFalse(gen_btns[0].disabled)
+
+    def test_lmstudio_url_env_defaults_and_port_normalization(self) -> None:
+        import os
+        import app as app_mod
+
+        self.assertEqual(app_mod._normalize_lmstudio_url("100.116.233.47", "1234"), "http://100.116.233.47:1234")
+        self.assertEqual(app_mod._normalize_lmstudio_url("http://100.116.233.47:8080/v1", "1234"), "http://100.116.233.47:8080/v1")
+        self.assertEqual(app_mod._normalize_lmstudio_url("http://100.116.233.47", ""), "http://100.116.233.47")
+        self.assertEqual(app_mod._normalize_lmstudio_url("", "1234"), "")
+
+        with mock.patch.dict(os.environ, {"LMSTUDIO_HOST": "100.116.233.47", "LMSTUDIO_PORT": "1234"}, clear=False):
+            with mock.patch.object(app_mod, "DEFAULT_OPENAI_URL", ""):
+                self.assertEqual(app_mod._default_lmstudio_url(), "http://100.116.233.47:1234")
+
+        status = exam_service.check_backend_status("openai", "", "qwen3.5-4b")
+        self.assertFalse(status["ready"])
+        self.assertIn("empty", status["message"].lower())
+
 
 class TestExamServiceHelpers(unittest.TestCase):
     def test_check_backend_status_ollama_and_openai(self) -> None:

@@ -1,11 +1,13 @@
-"""Local-first Streamlit workbench for the distilled Qwen3.5-2B Exam Generator."""
+"""Local-first Streamlit app for the Qwen3.5-4B Exam Generator."""
 
 from __future__ import annotations
 
 import hashlib
 import html
+import os
 import re
 import time
+import urllib.parse
 from collections import Counter
 from typing import Any
 
@@ -14,6 +16,8 @@ import streamlit as st
 from exam_service import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
+    DEFAULT_OPENAI_MODEL,
+    DEFAULT_OPENAI_URL,
     build_and_validate_result,
     check_backend_status,
     combine_reference_material,
@@ -33,7 +37,7 @@ from schema import (
     expected_mcq_option_count,
 )
 
-# Design Read (antislop): academic print-room / Swiss minimalist workbench.
+# Design Read (antislop): academic print-room style for lecturers and students.
 # Dials: ENERGY 1 / RHYTHM 2 / MOTION 1.
 # - Typography (R-06): serif headings evoke printed exam sheets while keeping UI controls crisp.
 # - Palette (R-01, R-25, R-29, R-34): uses Streamlit theme tokens so light and dark modes hold AA contrast.
@@ -150,16 +154,100 @@ def _init_session_state() -> None:
 
 _RUNTIME_OLLAMA = "Local Ollama (My Laptop)"
 _RUNTIME_LMSTUDIO = "Remote LM Studio (Delvyn's PC)"
-_DEFAULT_LMSTUDIO_URL = "http://100.64.0.1:1234/v1"
-_DEFAULT_LMSTUDIO_MODEL = "qwen3.5-4b"
+
+
+def _default_lmstudio_url() -> str:
+    """Return initial LM Studio URL from env vars without hardcoding host/port."""
+    explicit = (os.environ.get("LMSTUDIO_URL") or DEFAULT_OPENAI_URL).strip()
+    if explicit:
+        return explicit
+    host = os.environ.get("LMSTUDIO_HOST", "").strip()
+    if not host:
+        return ""
+    port = os.environ.get("LMSTUDIO_PORT", "").strip()
+    return _normalize_lmstudio_url(host, port)
+
+
+def _default_lmstudio_model() -> str:
+    return os.environ.get("LMSTUDIO_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
+
+
+def _normalize_lmstudio_url(raw_url: str, port: str = "") -> str:
+    """Normalize an LM Studio base URL, injecting an optional port only if missing."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return ""
+    if "://" not in cleaned:
+        cleaned = f"http://{cleaned}"
+    port_clean = (port or "").strip().lstrip(":")
+    if not port_clean:
+        return cleaned
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.port is not None or not parsed.hostname:
+        return cleaned
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    userinfo = ""
+    if parsed.username:
+        userinfo = parsed.username
+        if parsed.password:
+            userinfo += f":{parsed.password}"
+        userinfo += "@"
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, f"{userinfo}{host}:{port_clean}", parsed.path, parsed.query, parsed.fragment)
+    )
+
+
+def validate_format_bloom_combo(
+    question_format: str, bloom_profile: str
+) -> tuple[str | None, str | None]:
+    """Return (blocking_error, info_notice) for Bloom profile vs. question format."""
+    if question_format in ("MCQ", "Complex MCQ"):
+        if bloom_profile == "C5-C6":
+            return (
+                "C5-C6 requires open-ended tasks for C6 (Create). Switch Question Format "
+                "to Mixed, Essay, or Case Study, or choose C3-C4 or C4-C6.",
+                None,
+            )
+        if bloom_profile in ("C4-C6", "C1-C6"):
+            return (
+                None,
+                "Multiple-choice questions cap at C5 (Evaluate). Choose Mixed, Essay, or "
+                "Case Study if you want C6 (Create) tasks.",
+            )
+    return None, None
+
+
+def _merge_bloom_format_guidance(
+    custom_instructions: str | None,
+    question_format: str,
+    bloom_profile: str,
+    language: str,
+) -> str | None:
+    """Append concise Bloom and format guidance without changing schema.py prompts."""
+    extra: str | None = None
+    if question_format in ("MCQ", "Complex MCQ") and bloom_profile in ("C4-C6", "C1-C6"):
+        extra = (
+            "Batasi semua soal pilihan ganda maksimal C4-C5; jangan beri label C6 pada soal pilihan ganda."
+            if language == "id"
+            else "Cap all MCQ and Complex MCQ items at C4-C5; do not tag any MCQ as C6."
+        )
+    elif question_format == "Mixed" and bloom_profile in ("C5-C6", "C4-C6", "C1-C6"):
+        extra = (
+            "Tempatkan soal C5-C6 pada Essay atau Studi Kasus, dan jaga Pilihan Ganda di C1-C4."
+            if language == "id"
+            else "Place C5-C6 items in Essay or Case Study questions and keep MCQs at C1-C4."
+        )
+
+    parts = [p.strip() for p in (custom_instructions, extra) if p and p.strip()]
+    return "\n".join(parts) if parts else None
 
 
 def _render_sidebar() -> dict[str, Any]:
-    """Render runtime provider and generation settings in the sidebar."""
+    """Render model server and output settings in the sidebar."""
     with st.sidebar:
-        st.header("Runtime Provider")
+        st.header("Model Server")
         provider = st.radio(
-            "Inference runtime",
+            "Run on",
             options=[_RUNTIME_OLLAMA, _RUNTIME_LMSTUDIO],
             index=0,
             key="runtime_provider_radio",
@@ -167,27 +255,41 @@ def _render_sidebar() -> dict[str, Any]:
         is_ollama = provider == _RUNTIME_OLLAMA
         backend = "ollama" if is_ollama else "openai"
 
-        base_url = st.text_input(
+        raw_url = st.text_input(
             "Server URL",
-            value=DEFAULT_OLLAMA_URL if is_ollama else _DEFAULT_LMSTUDIO_URL,
+            value=DEFAULT_OLLAMA_URL if is_ollama else _default_lmstudio_url(),
             key=f"server_url_{backend}",
-            placeholder=DEFAULT_OLLAMA_URL if is_ollama else _DEFAULT_LMSTUDIO_URL,
+            placeholder=DEFAULT_OLLAMA_URL if is_ollama else "http://<tailscale-ip>:<port>/v1",
         ).strip()
+        port_val = ""
+        if not is_ollama:
+            port_val = st.text_input(
+                "Port (if omitted in URL)",
+                value=os.environ.get("LMSTUDIO_PORT", "").strip(),
+                key="lmstudio_port_input",
+                placeholder="e.g. 1234",
+            ).strip()
+        effective_url = (
+            (raw_url or DEFAULT_OLLAMA_URL)
+            if is_ollama
+            else _normalize_lmstudio_url(raw_url, port_val)
+        )
+        default_model = DEFAULT_OLLAMA_MODEL if is_ollama else _default_lmstudio_model()
         model_name = st.text_input(
             "Model Name",
-            value=DEFAULT_OLLAMA_MODEL if is_ollama else _DEFAULT_LMSTUDIO_MODEL,
+            value=default_model,
             key=f"model_name_{backend}",
-            placeholder=DEFAULT_OLLAMA_MODEL if is_ollama else _DEFAULT_LMSTUDIO_MODEL,
+            placeholder=default_model,
         ).strip()
 
         api_key: str | None = None
         num_ctx: int | None = None
         if is_ollama:
             high_ctx = st.checkbox(
-                "High Context (16,384)",
+                "Use 16,384 context window",
                 value=False,
                 key="ollama_high_ctx_checkbox",
-                help="Default is 4,096 (safe for 4 GB VRAM laptop). Enable for 16,384 context.",
+                help="Defaults to 4,096 tokens to fit 4 GB VRAM. Turn on only for long reference files.",
             )
             num_ctx = 16384 if high_ctx else 4096
         else:
@@ -200,26 +302,29 @@ def _render_sidebar() -> dict[str, Any]:
             ).strip()
             api_key = api_key_raw or None
             st.caption(
-                "LM Studio uses its server-side loaded context length "
-                "(`16384` recommended on Delvyn's 16 GB PC)."
+                "LM Studio uses the context length loaded on the server "
+                "(16,384 recommended for 16 GB VRAM)."
             )
 
         if st.button("Test Connection", use_container_width=True, key="test_conn_btn"):
-            status = check_backend_status(
-                backend,
-                base_url or (DEFAULT_OLLAMA_URL if is_ollama else _DEFAULT_LMSTUDIO_URL),
-                model_name or (DEFAULT_OLLAMA_MODEL if is_ollama else _DEFAULT_LMSTUDIO_MODEL),
-                api_key=api_key,
-            )
-            if status["ready"] and status["model_loaded"]:
-                st.success(f"Connected: {status['message']}")
-            elif status["ready"]:
-                st.warning(f"Server reachable, model not matched: {status['message']}")
+            if not effective_url:
+                st.error("Enter Delvyn's LM Studio Server URL (or set LMSTUDIO_URL).")
             else:
-                st.error(status["message"])
+                status = check_backend_status(
+                    backend,
+                    effective_url,
+                    model_name or default_model,
+                    api_key=api_key,
+                )
+                if status["ready"] and status["model_loaded"]:
+                    st.success(f"Connected: {status['message']}")
+                elif status["ready"]:
+                    st.warning(f"Server reachable, model not found: {status['message']}")
+                else:
+                    st.error(status["message"])
 
         st.divider()
-        st.header("Generation Settings")
+        st.header("Output Settings")
         temperature = st.slider(
             "Temperature",
             min_value=0.0,
@@ -228,17 +333,17 @@ def _render_sidebar() -> dict[str, Any]:
             step=0.05,
             key="temperature_slider",
             help=(
-                "0.4 is recommended (matches Modelfile default) for accurate math and formatting; "
-                "higher increases variety but may cause drift on a small model."
+                "0.4 is recommended for accurate math and formatting (matches Modelfile). "
+                "Higher values add variety but can cause drift on a 4B model."
             ),
         )
         unlimited_tokens = st.checkbox(
-            "No output token cap (generate until done)",
+            "No output token limit",
             value=False,
             key="unlimited_tokens_checkbox",
             help=(
-                "Sends num_predict=-1 (Ollama) or omits max_tokens (LM Studio) so the "
-                "model stops naturally at <<<ANSWER_KEY>>>."
+                "Lets the model finish the answer key without cutting off at "
+                "Max output tokens."
             ),
         )
         max_tokens_val = st.number_input(
@@ -249,17 +354,17 @@ def _render_sidebar() -> dict[str, Any]:
             step=512,
             key="max_tokens_input",
             disabled=unlimited_tokens,
-            help="Caps generated tokens per exam.",
+            help="Maximum tokens generated per exam.",
         )
         effective_max_tokens = -1 if unlimited_tokens else int(max_tokens_val)
         st.caption(
-            "Qwen3.5 thinking mode is always disabled (`think=False` / `enable_thinking=False` + `<think>` stripping)."
+            "Thinking tags are turned off so output goes straight to the exam."
         )
 
     return {
         "backend": backend,
-        "base_url": base_url or (DEFAULT_OLLAMA_URL if is_ollama else _DEFAULT_LMSTUDIO_URL),
-        "model": model_name or (DEFAULT_OLLAMA_MODEL if is_ollama else _DEFAULT_LMSTUDIO_MODEL),
+        "base_url": effective_url,
+        "model": model_name or default_model,
         "api_key": api_key,
         "num_ctx": num_ctx,
         "temperature": float(temperature),
@@ -324,7 +429,7 @@ def _render_exam_form() -> dict[str, Any]:
             "Upload reference file (.txt, .md, .pdf, .docx)",
             type=["txt", "md", "pdf", "docx"],
             key="ref_file_input",
-            help="Attach lecture notes, syllabus excerpts, or source text to ground the questions.",
+            help="Attach notes, a syllabus, or reading material for the questions to use.",
         )
         uploaded_text, upload_error = _extract_uploaded_reference(uploaded_file)
 
@@ -349,7 +454,7 @@ def _render_exam_form() -> dict[str, Any]:
         pasted_text = st.text_area(
             "Or paste reference material (optional)",
             key="pasted_ref_input",
-            placeholder="Paste definitions, formulas, code snippets, or a reading passage...",
+            placeholder="Paste notes, formulas, code snippets, or a reading passage...",
             height=110,
         )
         combined_ref = combine_reference_material(uploaded_text, pasted_text)
@@ -371,7 +476,7 @@ def _render_exam_form() -> dict[str, Any]:
             option_count = expected_mcq_option_count(education_level)
             option_range = "A-D" if option_count == 4 else "A-E"
             st.caption(
-                f"Expected MCQ format for {education_level}: "
+                f"Multiple choice at {education_level} level uses "
                 f"{option_count} options ({option_range})."
             )
         with col_bloom:
@@ -381,19 +486,15 @@ def _render_exam_form() -> dict[str, Any]:
                 index=BLOOM_PROFILES.index("C1-C6"),
                 key="bloom_profile_select",
                 help=(
-                    "Bloom's Taxonomy (C1-C6) cognitive difficulty range:\n\n"
-                    "- **C1 (Remember):** Recall facts, definitions, formulas.\n"
-                    "- **C2 (Understand):** Explain concepts, classify, summarize.\n"
-                    "- **C3 (Apply):** Use concepts/formulas to solve standard problems.\n"
-                    "- **C4 (Analyze):** Break down scenarios, compare, diagnose causes.\n"
-                    "- **C5 (Evaluate):** Judge trade-offs, critique, justify decisions.\n"
-                    "- **C6 (Create):** Design, synthesize, propose new solutions.\n\n"
-                    "**Profile options:**\n"
-                    "- **C1-C2:** Basic recall & comprehension (LOTS).\n"
-                    "- **C3-C4:** Application & analysis (applied problems, data/code/scenarios).\n"
-                    "- **C5-C6:** Evaluation & creation (HOTS: defending trade-offs, designing).\n"
-                    "- **C4-C6:** All higher-order thinking (HOTS).\n"
-                    "- **C1-C6:** Balanced mix across all levels (default)."
+                    "Bloom's Taxonomy (C1-C6) difficulty levels:\n\n"
+                    "- **C1 (Remember):** Recall facts, definitions, or rules.\n"
+                    "- **C2 (Understand):** Explain ideas or classify concepts without calculation.\n"
+                    "- **C3 (Apply):** Solve problems using formulas or procedures.\n"
+                    "- **C4 (Analyze):** Compare mechanisms, trace code, or diagnose errors.\n"
+                    "- **C5 (Evaluate):** Judge trade-offs, critique claims, or justify a choice.\n"
+                    "- **C6 (Create):** Design or synthesize a new solution (Essay or Case Study only).\n\n"
+                    "Profiles: C1-C2 (recall), C3-C4 (apply/analyze), "
+                    "C5-C6 (evaluate/create), C4-C6 (upper levels), C1-C6 (full mix)."
                 ),
             )
 
@@ -417,7 +518,7 @@ def _render_exam_form() -> dict[str, Any]:
                 "Show Bloom labels on Student Sheet",
                 value=False,
                 key="show_bloom_checkbox",
-                help="Keep unchecked for real student exams; enable only for instructor review.",
+                help="Leave off for student exams. Turn on only to print [C1] to [C6] tags on questions.",
             )
 
         st.markdown(
@@ -434,6 +535,14 @@ def _render_exam_form() -> dict[str, Any]:
             )
             or "Mixed"
         )
+        combo_error, combo_notice = validate_format_bloom_combo(
+            question_format, bloom_profile
+        )
+        if combo_error:
+            st.error(combo_error)
+        elif combo_notice:
+            st.info(combo_notice)
+
         col_num, col_inst = st.columns([1, 2])
         with col_num:
             num_questions = st.number_input(
@@ -447,7 +556,7 @@ def _render_exam_form() -> dict[str, Any]:
             custom_instructions = st.text_area(
                 "Custom Instructions (optional)",
                 key="custom_instructions_input",
-                placeholder="e.g., Include one step-by-step trace and one diagnostic scenario.",
+                placeholder="Optional: e.g., include one code-tracing item and one error-diagnosis question.",
                 height=90,
             )
 
@@ -456,13 +565,14 @@ def _render_exam_form() -> dict[str, Any]:
             submitted = st.button(
                 "Generate Exam",
                 type="primary",
+                disabled=bool(combo_error),
                 use_container_width=True,
                 key="generate_exam_btn",
             )
         with col_hint:
             st.caption(
-                "Generates a Student Exam Sheet (questions only) and a separate "
-                "Answer Key with misconception rationales and point rubrics."
+                "Creates a student sheet (questions only) and an answer key with "
+                "distractor notes and point rubrics."
             )
 
     return {
@@ -535,12 +645,24 @@ def _run_exam_generation(
     max_tokens = runtime_cfg["max_tokens"]
     backend_label = "Ollama" if backend == "ollama" else "LM Studio"
 
+    combo_error, _ = validate_format_bloom_combo(
+        form_data["question_format"], form_data["bloom_profile"]
+    )
+    if combo_error:
+        st.error(combo_error)
+        return
+
     ok, err_msg = _backend_ready_for_generation(backend, base_url, model, api_key=api_key)
     if not ok:
         st.error(err_msg or f"{backend_label} backend is not ready.")
         return
 
-    custom_clean = (form_data["custom_instructions"] or "").strip() or None
+    custom_clean = _merge_bloom_format_guidance(
+        form_data["custom_instructions"],
+        form_data["question_format"],
+        form_data["bloom_profile"],
+        form_data["language"],
+    )
     user_prompt = build_user_prompt(
         topic=full_topic,
         education_level=form_data["education_level"],
@@ -635,12 +757,12 @@ def _render_student_sheet_tab(exam: dict[str, Any], slug: str) -> None:
             st.markdown(normalize_latex_for_markdown(student_sheet))
     else:
         st.warning(
-            "The model output omitted or malformed the <<<STUDENT_SHEET>>> block. "
-            "Inspect the unparsed output below or in Validation & Diagnostics, then regenerate."
+            "Could not find a complete student sheet block. Check the raw output below "
+            "or open Validation & Diagnostics, then try regenerating."
         )
         if raw_clean:
             with st.expander(
-                "Raw output fallback notice (unseparated output, may contain answers)",
+                "Raw output (unsplit, may contain answers)",
                 expanded=False,
             ):
                 st.code(raw_clean, language="markdown")
@@ -667,8 +789,8 @@ def _render_answer_key_tab(exam: dict[str, Any], slug: str) -> None:
             st.markdown(normalize_latex_for_markdown(answer_key))
     else:
         st.warning(
-            "No <<<ANSWER_KEY>>> section was extracted from the output. "
-            "Check Validation & Diagnostics (max_tokens may have truncated output) or Regenerate."
+            "Answer key block is missing or cut off. Raise Max output tokens "
+            "(or turn on No output token limit), then click Regenerate Exam."
         )
 
     col_dl, col_save = st.columns(2)
@@ -701,7 +823,7 @@ def _render_answer_key_tab(exam: dict[str, Any], slug: str) -> None:
                 st.error(f"Failed to save files to outputs/: {exc}")
         if not can_save:
             st.caption(
-                "Save disabled: answer key is empty (output was truncated before `<<<ANSWER_KEY>>>`—increase Max output tokens or Regenerate)."
+                "Save disabled because the answer key is empty. Raise Max output tokens or regenerate the exam first."
             )
 
     saved_paths = exam.get("saved_paths")
@@ -717,18 +839,18 @@ def _render_diagnostics_tab(exam: dict[str, Any]) -> None:
 
     if not errors and not warnings and result["student_sheet"] and result["answer_key"]:
         st.success(
-            "Validation passed: 0 errors, 0 warnings. "
-            "Tags, option counts, zero-leak rules, and answer rationales conform to the contract."
+            "All checks passed (0 errors, 0 warnings): sections, option counts, "
+            "answer isolation, and rationales are valid."
         )
     elif not errors:
         st.warning(
-            f"Validation passed with {len(warnings)} warning(s) and 0 errors. "
-            "Review the warnings below before distributing."
+            f"Passed with {len(warnings)} warning(s) and 0 errors. "
+            "Review the warnings below before using this exam."
         )
     else:
         st.error(
-            f"Validation detected {len(errors)} error(s) and {len(warnings)} warning(s). "
-            "Use 'Regenerate Exam' or increase max_tokens if output truncated."
+            f"Found {len(errors)} error(s) and {len(warnings)} warning(s). "
+            "Click Regenerate Exam or raise Max output tokens if the output was cut off."
         )
 
     if st.button("Regenerate Exam", key="regenerate_exam_btn"):
@@ -753,7 +875,7 @@ def _render_diagnostics_tab(exam: dict[str, Any]) -> None:
             f"Key letter sequence: {' '.join(key_letters)} | Balance: {summary}"
         )
     else:
-        st.caption("Key letter balance: no standard MCQ answer letters detected.")
+        st.caption("Key balance: no standard MCQ answer letters found.")
 
     st.subheader("Errors")
     if errors:
@@ -769,10 +891,10 @@ def _render_diagnostics_tab(exam: dict[str, Any]) -> None:
     else:
         st.caption("No validation warnings.")
 
-    with st.expander("Exact user_prompt sent", expanded=False):
+    with st.expander("Prompt sent to model", expanded=False):
         st.code(result["user_prompt"], language="markdown")
 
-    with st.expander("Cleaned raw model output (<think> stripped)", expanded=False):
+    with st.expander("Cleaned raw output", expanded=False):
         st.code(result["raw_clean"], language="markdown")
 
 
@@ -780,7 +902,7 @@ def _render_output_workspace() -> None:
     exam = st.session_state.get("last_exam")
     if not exam:
         st.info(
-            "No exam generated yet. Fill in a topic above and click 'Generate Exam'."
+            "No exam yet. Enter a topic above and click Generate Exam."
         )
         return
 
@@ -818,9 +940,9 @@ def _render_output_workspace() -> None:
 
 
 def main() -> None:
-    """Entry point for the local Qwen3.5-2B Exam Generator Streamlit application."""
+    """Entry point for the Qwen3.5-4B Exam Generator Streamlit app."""
     st.set_page_config(
-        page_title="Exam Generator Workbench | Qwen3.5-2B",
+        page_title="Exam Generator | Qwen3.5-4B",
         layout="wide",
         initial_sidebar_state="expanded",
     )
@@ -829,10 +951,10 @@ def main() -> None:
 
     st.markdown(
         '<div class="exam-header">'
-        "<h1>Exam Generator Workbench</h1>"
+        "<h1>Exam Generator</h1>"
         '<p class="exam-subtitle">'
-        "Local-first bilingual exam authoring with separated student sheets, "
-        "misconception-driven answer keys, and contract validation."
+        "Generate Indonesian or English exams locally with a separate student sheet, "
+        "answer key, and format checks."
         "</p></div>",
         unsafe_allow_html=True,
     )

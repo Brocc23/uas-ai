@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import urllib.error
 import urllib.request
@@ -25,10 +26,12 @@ from local_runner import (
 from schema import CANONICAL_SYSTEM_PROMPT, parse_exam_output
 from validate_dataset import validate_record
 
-DEFAULT_OLLAMA_URL = "http://localhost:11434"
-DEFAULT_OLLAMA_MODEL = "qwen3.5-exam"
-DEFAULT_OPENAI_URL = "http://localhost:8080/v1"
-DEFAULT_OPENAI_MODEL = "qwen3.5-2b"
+DEFAULT_OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+DEFAULT_OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5-exam")
+DEFAULT_OPENAI_URL = (
+    os.environ.get("LMSTUDIO_URL") or os.environ.get("OPENAI_BASE_URL") or ""
+)
+DEFAULT_OPENAI_MODEL = os.environ.get("LMSTUDIO_MODEL", "qwen3.5-4b")
 
 _SUPPORTED_TEXT_EXTS = {".txt", ".md", ".markdown"}
 _THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
@@ -72,6 +75,14 @@ def check_backend_status(
 
     default_url = DEFAULT_OLLAMA_URL if backend_norm == "ollama" else DEFAULT_OPENAI_URL
     raw_base = (base_url or "").strip() or default_url
+    if not raw_base:
+        return {
+            "ready": False,
+            "model_loaded": False,
+            "models": [],
+            "message": "Server URL is empty. Enter a server URL or set LMSTUDIO_URL.",
+            "url": "",
+        }
 
     if backend_norm == "ollama":
         probe_url = f"{raw_base.rstrip('/')}/api/tags"
@@ -419,6 +430,8 @@ def stream_openai_chat(
 ) -> Iterator[str]:
     """Stream cleaned chat chunks from an OpenAI-compatible /v1/chat/completions endpoint."""
     raw_base = (base_url or "").strip() or DEFAULT_OPENAI_URL
+    if not raw_base:
+        raise ValueError("Server URL is required (pass base_url or set LMSTUDIO_URL).")
     url = f"{_normalize_openai_v1(raw_base)}/chat/completions"
     payload: dict[str, Any] = {
         "model": model,
@@ -485,6 +498,8 @@ def generate_openai_chat(
 ) -> str:
     """Generate a response from an OpenAI-compatible server via local_runner."""
     raw_base = (base_url or "").strip() or DEFAULT_OPENAI_URL
+    if not raw_base:
+        raise ValueError("Server URL is required (pass base_url or set LMSTUDIO_URL).")
     return _generate_openai(
         raw_base, model, messages, temperature, max_tokens, api_key=api_key
     )
