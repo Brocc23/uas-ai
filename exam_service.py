@@ -15,7 +15,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from local_runner import (
     _generate_openai,
@@ -23,8 +23,13 @@ from local_runner import (
     _normalize_openai_v1,
     _slugify,
 )
-from schema import CANONICAL_SYSTEM_PROMPT, parse_exam_output
-from validate_dataset import validate_record
+from schema import (
+    CANONICAL_SYSTEM_PROMPT,
+    STUDENT_SHEET_END,
+    STUDENT_SHEET_START,
+    parse_exam_output,
+)
+from validate_dataset import _user_requests_bloom_labels, validate_record
 
 DEFAULT_OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 DEFAULT_OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5-exam")
@@ -369,8 +374,11 @@ def stream_ollama_chat(
     temperature: float,
     max_tokens: int | None,
     num_ctx: int | None = None,
+    *,
+    enable_thinking: bool = False,
+    on_reasoning: Callable[[str], None] | None = None,
 ) -> Iterator[str]:
-    """Stream cleaned chat chunks from Ollama /api/chat with thinking disabled."""
+    """Stream cleaned chat chunks from Ollama /api/chat."""
     raw_base = (base_url or "").strip() or DEFAULT_OLLAMA_URL
     url = f"{raw_base.rstrip('/')}/api/chat"
     if max_tokens is None or max_tokens <= 0:
@@ -385,7 +393,7 @@ def stream_ollama_chat(
         "model": model,
         "messages": messages,
         "stream": True,
-        "think": False,
+        "think": bool(enable_thinking),
         "options": {
             "temperature": temperature,
             "top_p": 0.85,
@@ -411,7 +419,11 @@ def stream_ollama_chat(
                 obj = json.loads(line)
                 if obj.get("error"):
                     raise RuntimeError(f"Ollama error: {obj['error']}")
-                piece = obj.get("message", {}).get("content", "")
+                msg = obj.get("message") or {}
+                reasoning_piece = msg.get("thinking") or ""
+                if reasoning_piece and on_reasoning is not None:
+                    on_reasoning(reasoning_piece)
+                piece = msg.get("content", "")
                 if piece:
                     yield piece
                 if obj.get("done"):
@@ -427,6 +439,9 @@ def stream_openai_chat(
     temperature: float,
     max_tokens: int | None,
     api_key: str | None = None,
+    *,
+    enable_thinking: bool = False,
+    on_reasoning: Callable[[str], None] | None = None,
 ) -> Iterator[str]:
     """Stream cleaned chat chunks from an OpenAI-compatible /v1/chat/completions endpoint."""
     raw_base = (base_url or "").strip() or DEFAULT_OPENAI_URL
@@ -439,8 +454,10 @@ def stream_openai_chat(
         "temperature": temperature,
         "stream": True,
         "stop": ["<|im_start|>", "<|im_end|>", "<|endoftext|>"],
-        "chat_template_kwargs": {"enable_thinking": False},
     }
+    if not enable_thinking:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        payload["reasoning_effort"] = "none"
     if max_tokens is not None and max_tokens > 0:
         payload["max_tokens"] = int(max_tokens)
 
@@ -461,9 +478,12 @@ def stream_openai_chat(
         try:
             resp = _open_stream(payload)
         except urllib.error.HTTPError as exc:
-            if exc.code in (400, 422):
+            if exc.code in (400, 422) and (
+                "chat_template_kwargs" in payload or "reasoning_effort" in payload
+            ):
                 fallback_payload = dict(payload)
                 fallback_payload.pop("chat_template_kwargs", None)
+                fallback_payload.pop("reasoning_effort", None)
                 resp = _open_stream(fallback_payload)
             else:
                 raise
@@ -481,6 +501,11 @@ def stream_openai_chat(
                 if not choices:
                     continue
                 delta = choices[0].get("delta") or {}
+                reasoning_piece = (
+                    delta.get("reasoning_content") or delta.get("reasoning") or ""
+                )
+                if reasoning_piece and on_reasoning is not None:
+                    on_reasoning(reasoning_piece)
                 piece = delta.get("content") or ""
                 if piece:
                     yield piece
@@ -505,16 +530,103 @@ def generate_openai_chat(
     )
 
 
+_STUDENT_BLOOM_TAG_RE = re.compile(
+    r"(?i)(?:\*\*|__)?"
+    r"(?:\[\s*C[1-6](?:\s*[-–/,]\s*C?[1-6])*(?:\s*:[^\]\n]{0,40})?\s*\]"
+    r"|\(\s*C[1-6](?:\s*[-–/,]\s*C?[1-6])*(?:\s*:[^\)\n]{0,40})?\s*\))"
+    r"(?:\*\*|__)?"
+)
+_STUDENT_BLOCK_RE = re.compile(
+    re.escape(STUDENT_SHEET_START) + r".*?" + re.escape(STUDENT_SHEET_END),
+    re.DOTALL,
+)
+
+
+def strip_bloom_labels(text: str) -> str:
+    """Remove [C1]-[C6] / (C1)-(C6) Bloom tags while preserving line structure and formulas."""
+    if not text:
+        return text
+    cleaned_lines: list[str] = []
+    for line in text.splitlines():
+        if not _STUDENT_BLOOM_TAG_RE.search(line):
+            cleaned_lines.append(line)
+            continue
+        # Remove leading-of-line tag without losing indentation, then any inline tags.
+        indent_m = re.match(r"^([ \t]*)", line)
+        indent = indent_m.group(1) if indent_m else ""
+        body = line[len(indent) :]
+        while True:
+            m = _STUDENT_BLOOM_TAG_RE.search(body)
+            if not m:
+                break
+            before = body[: m.start()].rstrip(" \t")
+            after = body[m.end() :].lstrip(" \t")
+            if not before or not after:
+                body = before + after
+            elif after[:1] in ".,;:?!":
+                body = before + after
+            else:
+                body = f"{before} {after}"
+        cleaned_lines.append((indent + body).rstrip(" \t"))
+    return "\n".join(cleaned_lines)
+
+
+def build_audit_messages(user_prompt: str, raw_exam: str) -> list[dict[str, str]]:
+    """Build Pass-2 self-audit messages to verify math, logic, and Bloom calibration."""
+    audit_prompt = (
+        "Audit dan perbaiki paket soal ujian berikut berdasarkan spesifikasi asli.\n\n"
+        "Checklist verifikasi wajib:\n"
+        "1. Selesaikan ulang setiap soal dari awal: pastikan semua parameter yang dibutuhkan tertulis di soal, "
+        "perhitungan angka & satuan benar, pertidaksamaan logis konsisten dengan kesimpulan (mis. jarak henti > jarak awal berarti tabrakan), "
+        "dan kunci jawaban PG benar-benar ada di salah satu opsi.\n"
+        "2. Cek ambiguitas tanda, alasan, dan skenario: jangan mencampur istilah skalar ('besar'/'perlambatan') dengan opsi bertanda (+/-) yang bentrok tanpa konvensi arah yang jelas; "
+        "pada opsi sebab-akibat ('... karena ...'), pastikan pernyataan DAN alasannya sama-sama benar secara fisis; "
+        "dan pastikan urutan tahapan gerak/proses (mis. berhenti vs GLB) sesuai tujuan soal serta batas kendalanya logis.\n"
+        "3. Kalibrasi level Bloom pada Kunci Jawaban: perhitungan rumus langsung = C3 (bukan C4/C5); "
+        "C4 harus membandingkan/mendiagnosis; C5 harus menilai berdasarkan kriteria.\n"
+        "4. Pastikan format tetap memakai <<<STUDENT_SHEET>>>...<<</STUDENT_SHEET>>> dan "
+        "<<<ANSWER_KEY>>>...<<</ANSWER_KEY>>> tanpa bocoran jawaban maupun label [C1]-[C6] di lembar soal (kecuali diminta).\n"
+        "5. Kembalikan HANYA versi lengkap yang sudah diperbaiki dalam blok <<<STUDENT_SHEET>>> dan <<<ANSWER_KEY>>>.\n\n"
+        f"Spesifikasi asli:\n{user_prompt}\n\n"
+        f"Draf soal untuk diaudit:\n{raw_exam}"
+    )
+    return [
+        {"role": "system", "content": CANONICAL_SYSTEM_PROMPT},
+        {"role": "user", "content": audit_prompt},
+    ]
+
+
 def build_and_validate_result(
     user_prompt: str,
     raw_output: str,
     elapsed_seconds: float,
+    *,
+    strip_student_bloom_labels: bool | None = None,
 ) -> dict[str, Any]:
     """Parse model output into sections, normalize LaTeX, and run canonical dataset validation."""
     parsed = parse_exam_output(raw_output)
     student_sheet = normalize_latex_for_markdown(parsed["student_sheet"])
     answer_key = normalize_latex_for_markdown(parsed["answer_key"])
     raw_clean = normalize_latex_for_markdown(parsed["raw_clean"])
+
+    should_strip = (
+        not _user_requests_bloom_labels(user_prompt)
+        if strip_student_bloom_labels is None
+        else bool(strip_student_bloom_labels)
+    )
+    if should_strip and student_sheet:
+        stripped = strip_bloom_labels(student_sheet)
+        if stripped != student_sheet:
+            student_sheet = stripped
+            if _STUDENT_BLOCK_RE.search(raw_clean):
+                raw_clean = _STUDENT_BLOCK_RE.sub(
+                    lambda _m: f"{STUDENT_SHEET_START}\n{student_sheet}\n{STUDENT_SHEET_END}",
+                    raw_clean,
+                    count=1,
+                )
+            elif not answer_key:
+                raw_clean = student_sheet
+
     record = {
         "messages": [
             {"role": "system", "content": CANONICAL_SYSTEM_PROMPT},
@@ -588,6 +700,7 @@ __all__ = [
     "DEFAULT_OPENAI_MODEL",
     "DEFAULT_OPENAI_URL",
     "build_and_validate_result",
+    "build_audit_messages",
     "check_backend_status",
     "combine_reference_material",
     "compose_topic",
@@ -597,4 +710,5 @@ __all__ = [
     "save_exam_outputs",
     "stream_ollama_chat",
     "stream_openai_chat",
+    "strip_bloom_labels",
 ]

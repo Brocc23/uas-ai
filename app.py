@@ -9,7 +9,7 @@ import re
 import time
 import urllib.parse
 from collections import Counter
-from typing import Any
+from typing import Any, Iterator
 
 import streamlit as st
 
@@ -19,6 +19,7 @@ from exam_service import (
     DEFAULT_OPENAI_MODEL,
     DEFAULT_OPENAI_URL,
     build_and_validate_result,
+    build_audit_messages,
     check_backend_status,
     combine_reference_material,
     compose_topic,
@@ -275,12 +276,52 @@ def _render_sidebar() -> dict[str, Any]:
             else _normalize_lmstudio_url(raw_url, port_val)
         )
         default_model = DEFAULT_OLLAMA_MODEL if is_ollama else _default_lmstudio_model()
-        model_name = st.text_input(
-            "Model Name",
-            value=default_model,
-            key=f"model_name_{backend}",
-            placeholder=default_model,
-        ).strip()
+        discovered_key = f"discovered_models_{backend}"
+        status_key = f"conn_status_{backend}"
+        select_key = f"model_select_{backend}"
+        pending_select_key = f"_pending_{select_key}"
+        custom_option = "Custom (type manually)..."
+
+        discovered = st.session_state.get(discovered_key)
+        listed_models = (
+            list(discovered["models"])
+            if isinstance(discovered, dict)
+            and discovered.get("url") == effective_url
+            and discovered.get("models")
+            else []
+        )
+
+        if listed_models:
+            options = [*listed_models, custom_option]
+            pending_val = st.session_state.pop(pending_select_key, None)
+            if pending_val in options:
+                st.session_state[select_key] = pending_val
+            elif st.session_state.get(select_key) not in options:
+                st.session_state[select_key] = listed_models[0]
+            selected_opt = st.selectbox(
+                "Model Name",
+                options=options,
+                key=select_key,
+                help="Models listed by the server. Pick one or choose Custom to type manually.",
+            )
+            if selected_opt == custom_option:
+                model_name = st.text_input(
+                    "Custom Model Name",
+                    value=default_model,
+                    key=f"model_name_{backend}",
+                    placeholder=default_model,
+                ).strip()
+            else:
+                model_name = selected_opt
+        else:
+            st.session_state.pop(pending_select_key, None)
+            model_name = st.text_input(
+                "Model Name",
+                value=default_model,
+                key=f"model_name_{backend}",
+                placeholder=default_model,
+                help="Click 'Test Connection & Load Models' below to populate a dropdown of available models.",
+            ).strip()
 
         api_key: str | None = None
         num_ctx: int | None = None
@@ -306,22 +347,50 @@ def _render_sidebar() -> dict[str, Any]:
                 "(16,384 recommended for 16 GB VRAM)."
             )
 
-        if st.button("Test Connection", use_container_width=True, key="test_conn_btn"):
+        if st.button("Test Connection & Load Models", use_container_width=True, key="test_conn_btn"):
             if not effective_url:
+                st.session_state.pop(discovered_key, None)
+                st.session_state.pop(status_key, None)
                 st.error("Enter Delvyn's LM Studio Server URL (or set LMSTUDIO_URL).")
             else:
+                target_model = model_name or default_model
                 status = check_backend_status(
                     backend,
                     effective_url,
-                    model_name or default_model,
+                    target_model,
                     api_key=api_key,
                 )
-                if status["ready"] and status["model_loaded"]:
-                    st.success(f"Connected: {status['message']}")
-                elif status["ready"]:
-                    st.warning(f"Server reachable, model not found: {status['message']}")
+                st.session_state[status_key] = {"url": effective_url, "status": status}
+                models = status.get("models") or []
+                if status["ready"] and models:
+                    st.session_state[discovered_key] = {"url": effective_url, "models": models}
+                    if st.session_state.get(select_key) != custom_option:
+                        matched = next(
+                            (m for m in models if m == target_model or m.startswith(f"{target_model}:")),
+                            models[0],
+                        )
+                        st.session_state[pending_select_key] = matched
                 else:
-                    st.error(status["message"])
+                    st.session_state.pop(discovered_key, None)
+                st.rerun()
+
+        saved_conn = st.session_state.get(status_key)
+        if isinstance(saved_conn, dict) and saved_conn.get("url") == effective_url:
+            status = saved_conn["status"]
+            models = status.get("models") or []
+            current_target = model_name or default_model
+            if not status["ready"]:
+                st.error(status["message"])
+            elif models and any(
+                m == current_target or m.startswith(f"{current_target}:") for m in models
+            ):
+                st.success(
+                    f"Connected ({len(models)} model(s) listed): using '{current_target}'."
+                )
+            elif status["model_loaded"]:
+                st.success(f"Connected: {status['message']}")
+            else:
+                st.warning(f"Server reachable, model not found: {status['message']}")
 
         st.divider()
         st.header("Output Settings")
@@ -357,8 +426,14 @@ def _render_sidebar() -> dict[str, Any]:
             help="Maximum tokens generated per exam.",
         )
         effective_max_tokens = -1 if unlimited_tokens else int(max_tokens_val)
-        st.caption(
-            "Thinking tags are turned off so output goes straight to the exam."
+        enable_thinking = st.checkbox(
+            "Enable thinking before answering",
+            value=not is_ollama,
+            key=f"enable_thinking_{backend}",
+            help=(
+                "Recommended on Remote LM Studio for math and physics accuracy. "
+                "Keep off for the fine-tuned local Ollama model."
+            ),
         )
 
     return {
@@ -369,6 +444,7 @@ def _render_sidebar() -> dict[str, Any]:
         "num_ctx": num_ctx,
         "temperature": float(temperature),
         "max_tokens": effective_max_tokens,
+        "enable_thinking": bool(enable_thinking),
     }
 
 
@@ -617,12 +693,149 @@ def _backend_ready_for_generation(
     return True, None
 
 
+def _stream_and_store_exam(
+    *,
+    runtime_cfg: dict[str, Any],
+    messages: list[dict[str, str]],
+    user_prompt: str,
+    topic: str,
+    education_level: str,
+    bloom_profile: str,
+    question_format: str,
+    num_questions: int,
+    language: str,
+    show_bloom_labels: bool,
+    status_verb: str,
+    enable_thinking_override: bool | None = None,
+) -> None:
+    """Check backend readiness, stream chat output with live thinking updates, and store result."""
+    backend = runtime_cfg["backend"]
+    base_url = runtime_cfg["base_url"]
+    model = runtime_cfg["model"]
+    api_key = runtime_cfg["api_key"]
+    num_ctx = runtime_cfg["num_ctx"]
+    temperature = runtime_cfg["temperature"]
+    max_tokens = runtime_cfg["max_tokens"]
+    enable_thinking = (
+        runtime_cfg.get("enable_thinking", False)
+        if enable_thinking_override is None
+        else enable_thinking_override
+    )
+    backend_label = "Ollama" if backend == "ollama" else "LM Studio"
+
+    ok, err_msg = _backend_ready_for_generation(backend, base_url, model, api_key=api_key)
+    if not ok:
+        st.error(err_msg or f"{backend_label} backend is not ready.")
+        return
+
+    t0 = time.perf_counter()
+    raw_output = ""
+    stream_holder = st.empty()
+    with stream_holder.container():
+        with st.status(
+            f"{status_verb} via {backend_label} ({model})...",
+            expanded=True,
+        ) as gen_status:
+            state = {"thinking_chars": 0, "last_update": 0, "writing": False}
+
+            def _on_reasoning(piece: str) -> None:
+                state["thinking_chars"] += len(piece)
+                if (
+                    state["last_update"] == 0
+                    or state["thinking_chars"] - state["last_update"] >= 250
+                ):
+                    state["last_update"] = state["thinking_chars"]
+                    gen_status.update(
+                        label=f"Thinking via {backend_label} ({model})... ({state['thinking_chars']:,} chars)",
+                        state="running",
+                    )
+
+            def _track_writing(chunks: Iterator[str]) -> Iterator[str]:
+                for chunk in chunks:
+                    if not state["writing"]:
+                        state["writing"] = True
+                        gen_status.update(
+                            label=f"Writing exam via {backend_label} ({model})...",
+                            state="running",
+                        )
+                    yield chunk
+
+            try:
+                if backend == "ollama":
+                    raw_iter = stream_ollama_chat(
+                        base_url,
+                        model,
+                        messages,
+                        temperature,
+                        max_tokens,
+                        num_ctx=num_ctx,
+                        enable_thinking=enable_thinking,
+                        on_reasoning=_on_reasoning,
+                    )
+                else:
+                    raw_iter = stream_openai_chat(
+                        base_url,
+                        model,
+                        messages,
+                        temperature,
+                        max_tokens,
+                        api_key=api_key,
+                        enable_thinking=enable_thinking,
+                        on_reasoning=_on_reasoning,
+                    )
+                streamed = st.write_stream(_track_writing(raw_iter))
+                raw_output = (
+                    streamed
+                    if isinstance(streamed, str)
+                    else "".join(str(part) for part in streamed)
+                )
+                elapsed = time.perf_counter() - t0
+                gen_status.update(
+                    label=f"Completed in {elapsed:.2f}s via {backend_label} ({model})",
+                    state="complete",
+                    expanded=False,
+                )
+            except Exception as exc:
+                gen_status.update(
+                    label=f"{backend_label} request failed",
+                    state="error",
+                    expanded=True,
+                )
+                st.error(
+                    f"Request failed while streaming from {backend_label}: {exc}. "
+                    "Check that the server is running and the model fits in memory."
+                )
+                return
+    stream_holder.empty()
+
+    result = build_and_validate_result(
+        user_prompt,
+        raw_output,
+        elapsed,
+        strip_student_bloom_labels=not show_bloom_labels,
+    )
+    st.session_state["last_exam"] = {
+        "result": result,
+        "topic": topic,
+        "education_level": education_level,
+        "bloom_profile": bloom_profile,
+        "question_format": question_format,
+        "num_questions": num_questions,
+        "language": language,
+        "show_bloom_labels": bool(show_bloom_labels),
+        "backend": backend,
+        "model": model,
+        "base_url": base_url,
+        "saved_paths": None,
+    }
+
+
 def _run_exam_generation(
     *,
     form_data: dict[str, Any],
     runtime_cfg: dict[str, Any],
 ) -> None:
-    """Validate inputs, check backend readiness, stream output, and save session result."""
+    """Validate inputs, build prompts, and run exam generation."""
     if form_data["upload_error"]:
         st.error(
             f"Fix or remove the invalid reference file '{form_data['uploaded_file_name']}' "
@@ -636,25 +849,11 @@ def _run_exam_generation(
         st.error("Topic / Topik is required. Enter an exam topic before generating.")
         return
 
-    backend = runtime_cfg["backend"]
-    base_url = runtime_cfg["base_url"]
-    model = runtime_cfg["model"]
-    api_key = runtime_cfg["api_key"]
-    num_ctx = runtime_cfg["num_ctx"]
-    temperature = runtime_cfg["temperature"]
-    max_tokens = runtime_cfg["max_tokens"]
-    backend_label = "Ollama" if backend == "ollama" else "LM Studio"
-
     combo_error, _ = validate_format_bloom_combo(
         form_data["question_format"], form_data["bloom_profile"]
     )
     if combo_error:
         st.error(combo_error)
-        return
-
-    ok, err_msg = _backend_ready_for_generation(backend, base_url, model, api_key=api_key)
-    if not ok:
-        st.error(err_msg or f"{backend_label} backend is not ready.")
         return
 
     custom_clean = _merge_bloom_format_guidance(
@@ -679,72 +878,43 @@ def _run_exam_generation(
         {"role": "user", "content": user_prompt},
     ]
 
-    t0 = time.perf_counter()
-    raw_output = ""
-    stream_holder = st.empty()
-    with stream_holder.container():
-        with st.status(
-            f"Generating exam via {backend_label} ({model})...",
-            expanded=True,
-        ) as gen_status:
-            try:
-                if backend == "ollama":
-                    token_iter = stream_ollama_chat(
-                        base_url,
-                        model,
-                        messages,
-                        temperature,
-                        max_tokens,
-                        num_ctx=num_ctx,
-                    )
-                else:
-                    token_iter = stream_openai_chat(
-                        base_url,
-                        model,
-                        messages,
-                        temperature,
-                        max_tokens,
-                        api_key=api_key,
-                    )
-                streamed = st.write_stream(token_iter)
-                raw_output = (
-                    streamed
-                    if isinstance(streamed, str)
-                    else "".join(str(part) for part in streamed)
-                )
-                elapsed = time.perf_counter() - t0
-                gen_status.update(
-                    label=f"Generated in {elapsed:.2f}s via {backend_label} ({model})",
-                    state="complete",
-                    expanded=False,
-                )
-            except Exception as exc:
-                gen_status.update(
-                    label=f"{backend_label} generation failed",
-                    state="error",
-                    expanded=True,
-                )
-                st.error(
-                    f"Generation failed while streaming from {backend_label}: {exc}. "
-                    "Check that the server is running and the model fits in memory."
-                )
-                return
-    stream_holder.empty()
+    _stream_and_store_exam(
+        runtime_cfg=runtime_cfg,
+        messages=messages,
+        user_prompt=user_prompt,
+        topic=full_topic,
+        education_level=form_data["education_level"],
+        bloom_profile=form_data["bloom_profile"],
+        question_format=form_data["question_format"],
+        num_questions=form_data["num_questions"],
+        language=form_data["language"],
+        show_bloom_labels=form_data["show_bloom_labels"],
+        status_verb="Generating exam",
+    )
 
-    result = build_and_validate_result(user_prompt, raw_output, elapsed)
-    st.session_state["last_exam"] = {
-        "result": result,
-        "topic": full_topic,
-        "education_level": form_data["education_level"],
-        "bloom_profile": form_data["bloom_profile"],
-        "question_format": form_data["question_format"],
-        "num_questions": form_data["num_questions"],
-        "language": form_data["language"],
-        "backend": backend,
-        "model": model,
-        "base_url": base_url,
-        "saved_paths": None,
-    }
+
+def _run_exam_audit(*, exam: dict[str, Any], runtime_cfg: dict[str, Any]) -> None:
+    """Run Pass-2 math, logic, and Bloom verification on the current exam."""
+    result = exam["result"]
+    user_prompt = result["user_prompt"]
+    draft = result["raw_clean"] or (
+        f"<<<STUDENT_SHEET>>>\n{result['student_sheet']}\n<<</STUDENT_SHEET>>>\n"
+        f"<<<ANSWER_KEY>>>\n{result['answer_key']}\n<<</ANSWER_KEY>>>"
+    )
+    _stream_and_store_exam(
+        runtime_cfg=runtime_cfg,
+        messages=build_audit_messages(user_prompt, draft),
+        user_prompt=user_prompt,
+        topic=exam["topic"],
+        education_level=exam["education_level"],
+        bloom_profile=exam["bloom_profile"],
+        question_format=exam["question_format"],
+        num_questions=exam["num_questions"],
+        language=exam["language"],
+        show_bloom_labels=bool(exam.get("show_bloom_labels", False)),
+        status_verb="Verifying & fixing exam (Pass 2)",
+        enable_thinking_override=None if runtime_cfg["backend"] == "ollama" else True,
+    )
 
 
 def _render_student_sheet_tab(exam: dict[str, Any], slug: str) -> None:
@@ -922,6 +1092,21 @@ def _render_output_workspace() -> None:
         unsafe_allow_html=True,
     )
 
+    col_verify, col_verify_hint = st.columns([1, 2], vertical_alignment="center")
+    with col_verify:
+        if st.button(
+            "Verify & Fix Exam (Pass 2)",
+            disabled=not (exam["result"]["student_sheet"] or exam["result"]["raw_clean"]),
+            use_container_width=True,
+            key="verify_exam_btn",
+        ):
+            st.session_state["_trigger_verify"] = True
+            st.rerun()
+    with col_verify_hint:
+        st.caption(
+            "Optional Pass 2: asks the model to re-solve math, check inequalities, and verify Bloom tags."
+        )
+
     slug = _safe_filename_slug(exam["topic"])
     tab_student, tab_key, tab_diag = st.tabs(
         [
@@ -963,9 +1148,15 @@ def main() -> None:
     form_data = _render_exam_form()
 
     regenerate_requested = bool(st.session_state.pop("_trigger_regenerate", False))
+    verify_requested = bool(st.session_state.pop("_trigger_verify", False))
     if form_data["submitted"] or regenerate_requested:
         _run_exam_generation(
             form_data=form_data,
+            runtime_cfg=runtime_cfg,
+        )
+    elif verify_requested and st.session_state.get("last_exam"):
+        _run_exam_audit(
+            exam=st.session_state["last_exam"],
             runtime_cfg=runtime_cfg,
         )
 

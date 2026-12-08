@@ -35,7 +35,7 @@ The distilled model produces two tagged sections per request:
 
 ## Step 1: Dataset Preparation & Validation
 
-Install local dependencies (only `pypdf` is needed for PDF reference files; `transformers>=5.2.0` is needed for `--backend hf`):
+Install local dependencies (`torch>=2.5.0` and `transformers>=5.2.0` are used for `--backend hf`, `pypdf` for PDF references, and `streamlit` for the GUI):
 
 ```bash
 pip install -r requirements.txt
@@ -113,23 +113,25 @@ python local_runner.py --backend hf --model-path unsloth/Qwen3.5-4B --adapter-pa
 
 ## Local GUI (Streamlit)
 
-Run the local-first Streamlit web interface after starting Ollama with `qwen3.5-exam` (`http://localhost:11434`):
+Run the Streamlit web interface (`http://localhost:8501`):
 
 ```bash
 streamlit run app.py
 ```
 
 Key features:
-- **Dual-runtime connection & generation controls**: Switch between **Local Ollama** (`qwen3.5-exam` at `http://localhost:11434`, with `4096` safe laptop `num_ctx` default toggleable to `16384`) and **Remote LM Studio on Delvyn's 16 GB PC** over Tailscale (OpenAI-compatible endpoint). Verifies server/model availability on submit, disables Qwen3.5 thinking mode (`think=False` + `<think>` tag stripping), and lets you configure `temperature` and output tokens.
-- **Guided exam builder**: Enter optional subject and required topic, upload `.txt`/`.md`/`.pdf`/`.docx` or paste reference material, pick education level (`SD`, `SMP`, `SMA`, `SMK`, `Kuliah`, `University` with automatic 4 vs. 5 MCQ option expectations), Bloom profile, language (`id`/`en`), question format, arbitrary question count (`1+`), and custom instructions.
-- **Separated outputs & export**: View **Student Exam Sheet** (zero answer leaks) and **Answer Key & Rationale** in separate tabs, download either as `.md`, or save both into `outputs/`.
-- **Live validation diagnostics**: Automatically runs `validate_record(...)` to surface schema compliance, option counts, key distribution, errors, and warnings.
+- **Dual-runtime setup & model picker**: Switch between **Local Ollama (My Laptop)** (`http://localhost:11434`, `qwen3.5-exam`, `4096` default `num_ctx` toggleable to `16384`) and **Remote LM Studio (Delvyn's PC)** / any OpenAI-compatible `/v1` server (over Tailscale or LAN) with separate **Server URL**, **Port (if omitted in URL)**, and optional Bearer **API Key** fields.
+- **Environment variable defaults**: Optional `OLLAMA_URL`, `OLLAMA_MODEL`, `LMSTUDIO_URL` (or `OPENAI_BASE_URL`), `LMSTUDIO_HOST`, `LMSTUDIO_PORT`, and `LMSTUDIO_MODEL` pre-fill sidebar defaults without hardcoding remote IPs/ports.
+- **Test Connection & Load Models**: Probes `/api/tags` or `/v1/models` and turns **Model Name** into a dropdown of models listed by the server (with a `Custom (type manually)...` fallback).
+- **Thinking & output controls**: Defaults `temperature = 0.4` and `Max output tokens = 8192` (or **No output token limit**). **Enable thinking before answering** defaults off for local Ollama and on for remote LM Studio/OpenAI-compatible models, displaying live `Thinking...` character progress without leaking `<think>` tags into the exam.
+- **Guided exam builder & Bloom guards**: Supports subject/topic, `.txt`/`.md`/`.pdf`/`.docx` or pasted reference material, education level (`SD`/`SMP` 4 options `A`–`D`; `SMA`/`SMK`/`Kuliah`/`University` 5 options `A`–`E`), Bloom profile (`C1-C2`, `C3-C4`, `C5-C6`, `C4-C6`, `C1-C6`), language (`id`/`en`), format (`MCQ`, `Complex MCQ`, `Essay`, `Case Study`, `Mixed`), question count, and custom instructions. Blocks invalid `C5-C6` + MCQ-only combinations in the UI and deterministically strips unrequested `[C1]`–`[C6]` labels from the Student Sheet (preserving chemical formulas such as `(C2H5OH)`).
+- **Separated outputs, Pass-2 audit & validation**: View **Student Exam Sheet**, **Answer Key & Rationale**, and **Validation & Diagnostics** (`validate_record`, key distribution, errors/warnings), run optional **Verify & Fix Exam (Pass 2)** to re-check math, logic, and Bloom calibration, download `.md` files, or save both into `outputs/` (guarded when the answer key is empty).
 
 ---
 
 ## Running Unit Tests
 
-Run the full unit test suite (including schema, validator, dataset invariants, mocked runner backends, notebook syntax/config, and workspace hygiene):
+Run the full test suite (schema, validator, dataset invariants, mocked runner backends, Streamlit smoke tests, notebook config, and workspace hygiene):
 
 ```bash
 python -m unittest discover -s tests -v

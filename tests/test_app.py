@@ -157,6 +157,40 @@ class TestStreamOpenAIChat(unittest.TestCase):
                 self.assertEqual(len(seen_payloads), 2)
                 self.assertIn("chat_template_kwargs", seen_payloads[0])
                 self.assertNotIn("chat_template_kwargs", seen_payloads[1])
+                self.assertIn("reasoning_effort", seen_payloads[0])
+                self.assertNotIn("reasoning_effort", seen_payloads[1])
+
+    def test_enable_thinking_omits_disable_flags_and_reports_reasoning_callback(self) -> None:
+        seen_payloads: list[dict] = []
+        reasoning_chunks: list[str] = []
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n',
+            b'data: {"choices":[{"delta":{"reasoning":" step 2"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"<<<STUDENT_SHEET>>>\\nQ1"}}]}\n',
+            b"data: [DONE]\n",
+        ]
+
+        def fake_urlopen(req, timeout=600.0):
+            seen_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeResponse(sse_lines)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            chunks = list(
+                exam_service.stream_openai_chat(
+                    base_url="http://localhost:1234",
+                    model="local",
+                    messages=[{"role": "user", "content": "hi"}],
+                    temperature=0.4,
+                    max_tokens=8192,
+                    enable_thinking=True,
+                    on_reasoning=reasoning_chunks.append,
+                )
+            )
+
+        self.assertEqual("".join(chunks), "<<<STUDENT_SHEET>>>\nQ1")
+        self.assertEqual("".join(reasoning_chunks), "step 1 step 2")
+        self.assertNotIn("chat_template_kwargs", seen_payloads[0])
+        self.assertNotIn("reasoning_effort", seen_payloads[0])
 
 
 class TestNormalizeLatexForMarkdown(unittest.TestCase):
@@ -312,6 +346,49 @@ class TestAppSmoke(unittest.TestCase):
         self.assertFalse(status["ready"])
         self.assertIn("empty", status["message"].lower())
 
+    def test_test_connection_populates_model_dropdown_and_allows_custom(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        with mock.patch(
+            "exam_service.check_backend_status",
+            return_value={
+                "ready": True,
+                "model_loaded": False,
+                "models": ["qwen/qwen3.5-4b", "google/gemma-3-4b"],
+                "message": "openai reachable at http://100.116.233.47:54667/v1/models, but model 'qwen3.5-8b' was not found (2 model(s) listed).",
+                "url": "http://100.116.233.47:54667/v1/models",
+            },
+        ):
+            at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=15)
+            at.run()
+            self.assertFalse(at.exception)
+
+            at.sidebar.radio[0].set_value("Remote LM Studio (Delvyn's PC)").run()
+            at.sidebar.text_input(key="server_url_openai").set_value("100.116.233.47")
+            at.sidebar.text_input(key="lmstudio_port_input").set_value("54667").run()
+
+            at.sidebar.button(key="test_conn_btn").click().run()
+            self.assertFalse(at.exception)
+
+            model_select = at.sidebar.selectbox(key="model_select_openai")
+            self.assertEqual(
+                list(model_select.options),
+                ["qwen/qwen3.5-4b", "google/gemma-3-4b", "Custom (type manually)..."],
+            )
+            self.assertEqual(model_select.value, "qwen/qwen3.5-4b")
+            self.assertTrue(any("using 'qwen/qwen3.5-4b'" in s.value for s in at.sidebar.success))
+
+            # Pick the second listed model and re-click Test Connection (must not raise on widget key)
+            model_select.set_value("google/gemma-3-4b").run()
+            at.sidebar.button(key="test_conn_btn").click().run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.sidebar.selectbox(key="model_select_openai").value, "google/gemma-3-4b")
+
+            # Custom fallback still exposes manual text input
+            at.sidebar.selectbox(key="model_select_openai").set_value("Custom (type manually)...").run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.sidebar.text_input(key="model_name_openai").label, "Custom Model Name")
+
 
 class TestExamServiceHelpers(unittest.TestCase):
     def test_check_backend_status_ollama_and_openai(self) -> None:
@@ -408,6 +485,111 @@ class TestExamServiceHelpers(unittest.TestCase):
             self.assertTrue(s2.exists() and k2.exists())
             self.assertIn("_2_", s2.name)
             self.assertIn("_2_", k2.name)
+
+    def test_strip_bloom_labels_preserves_chemical_formulas_and_answer_key(self) -> None:
+        sample = (
+            "1. [C1] Hitung massa molar etanol (C2H5OH) dan glukosa (C6H12O6).\n"
+            "   **[C4]** a) Jelaskan alasannya. (C5: Evaluate)\n"
+        )
+        cleaned = exam_service.strip_bloom_labels(sample)
+        self.assertNotIn("[C1]", cleaned)
+        self.assertNotIn("[C4]", cleaned)
+        self.assertNotIn("(C5: Evaluate)", cleaned)
+        self.assertIn("(C2H5OH)", cleaned)
+        self.assertIn("(C6H12O6)", cleaned)
+        self.assertIn("1. Hitung massa molar etanol (C2H5OH) dan glukosa (C6H12O6).", cleaned)
+        self.assertIn("   a) Jelaskan alasannya.", cleaned)
+
+        user_prompt = (
+            "Education Level: SMA\n"
+            "Question Format: Multiple Choice\n"
+            "Number of Questions: 1\n"
+            "Topic: Chemistry\n"
+        )
+        raw = (
+            "<<<STUDENT_SHEET>>>\n"
+            "1. [C1] Formula of ethanol (C2H5OH)?\nA. a\nB. b\nC. c\nD. d\nE. e\n"
+            "<<</STUDENT_SHEET>>>\n"
+            "<<<ANSWER_KEY>>>\n"
+            "1. A [C1]\n"
+            "Rationale: (C2H5OH) is ethanol.\n"
+            "<<</ANSWER_KEY>>>\n"
+        )
+        res = exam_service.build_and_validate_result(user_prompt, raw, 0.5)
+        self.assertEqual(res["errors"], [])
+        self.assertNotIn("[C1]", res["student_sheet"])
+        self.assertIn("(C2H5OH)", res["student_sheet"])
+        self.assertIn("[C1]", res["answer_key"])
+
+    def test_verify_and_fix_exam_button_runs_pass2_audit(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        audited_raw = (
+            "<<<STUDENT_SHEET>>>\n"
+            "1. Audited question?\nA. 1\nB. 2\nC. 3\nD. 4\nE. 5\n"
+            "<<</STUDENT_SHEET>>>\n"
+            "<<<ANSWER_KEY>>>\n"
+            "1. B (C3)\n"
+            "Rationale: Audited rationale.\n"
+            "<<</ANSWER_KEY>>>\n"
+        )
+        with (
+            mock.patch(
+                "exam_service.check_backend_status",
+                return_value={
+                    "ready": True,
+                    "model_loaded": True,
+                    "models": ["local"],
+                    "message": "ok",
+                    "url": "http://100.116.233.47:54667/v1/models",
+                },
+            ),
+            mock.patch(
+                "exam_service.stream_openai_chat",
+                return_value=iter([audited_raw]),
+            ) as mock_stream,
+        ):
+            at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=15)
+            at.run()
+            at.sidebar.radio[0].set_value("Remote LM Studio (Delvyn's PC)").run()
+            at.sidebar.text_input(key="server_url_openai").set_value("100.116.233.47:54667").run()
+            at.session_state["last_exam"] = {
+                "result": {
+                    "student_sheet": "1. Draft question?",
+                    "answer_key": "1. A",
+                    "raw_clean": "<<<STUDENT_SHEET>>>\n1. Draft question?\n<<</STUDENT_SHEET>>>\n<<<ANSWER_KEY>>>\n1. A\n<<</ANSWER_KEY>>>",
+                    "errors": [],
+                    "warnings": [],
+                    "stats": {"mcq_count": 1, "complex_mcq_count": 0, "essay_count": 0, "key_letters": ["A"]},
+                    "user_prompt": "Education Level: SMA\nQuestion Format: Multiple Choice\nNumber of Questions: 1\nTopic: Physics\n",
+                    "elapsed_seconds": 1.0,
+                },
+                "topic": "Physics",
+                "education_level": "SMA",
+                "bloom_profile": "C1-C6",
+                "question_format": "MCQ",
+                "num_questions": 1,
+                "language": "id",
+                "show_bloom_labels": False,
+                "backend": "openai",
+                "model": "local",
+                "base_url": "http://100.116.233.47:54667",
+                "saved_paths": None,
+            }
+            at.run()
+            self.assertFalse(at.exception)
+
+            verify_btn = at.button(key="verify_exam_btn")
+            self.assertFalse(verify_btn.disabled)
+            verify_btn.click().run()
+            self.assertFalse(at.exception)
+            mock_stream.assert_called_once()
+            self.assertTrue(mock_stream.call_args.kwargs["enable_thinking"])
+            audit_user_msg = mock_stream.call_args.args[2][1]["content"]
+            self.assertIn("skalar", audit_user_msg)
+            self.assertIn("sebab-akibat", audit_user_msg)
+            self.assertIn("urutan tahapan", audit_user_msg)
+            self.assertIn("Audited question?", at.session_state["last_exam"]["result"]["student_sheet"])
 
 
 if __name__ == "__main__":
