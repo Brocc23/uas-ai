@@ -302,6 +302,10 @@ class TestAppSmoke(unittest.TestCase):
         self.assertIsNotNone(guided)
         self.assertIn("C4-C5", guided)
 
+        guided_c5 = app_mod._merge_bloom_format_guidance(None, "Mixed", "C1-C5", "id")
+        self.assertIsNotNone(guided_c5)
+        self.assertIn("jangan buat soal C6", guided_c5)
+
         with mock.patch(
             "exam_service.check_backend_status",
             return_value={
@@ -316,15 +320,15 @@ class TestAppSmoke(unittest.TestCase):
             at.run()
             self.assertFalse(at.exception)
 
-            at.selectbox(key="bloom_profile_select").set_value("C5-C6")
-            at.segmented_control(key="question_format_select").set_value("MCQ").run()
-            self.assertFalse(at.exception)
-            self.assertTrue(any("C5-C6" in e.value for e in at.error))
+            bloom_select = at.selectbox(key="bloom_profile_select")
+            self.assertEqual(bloom_select.value, "C1-C5")
+            self.assertFalse(any("C6" in opt for opt in bloom_select.options))
             gen_btns = [b for b in at.button if b.label == "Generate Exam"]
             self.assertEqual(len(gen_btns), 1)
-            self.assertTrue(gen_btns[0].disabled)
+            self.assertFalse(gen_btns[0].disabled)
 
-            at.segmented_control(key="question_format_select").set_value("Mixed").run()
+            bloom_select.set_value("C1-C4")
+            at.segmented_control(key="question_format_select").set_value("MCQ").run()
             self.assertFalse(at.exception)
             gen_btns = [b for b in at.button if b.label == "Generate Exam"]
             self.assertFalse(gen_btns[0].disabled)

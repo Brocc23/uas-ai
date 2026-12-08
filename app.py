@@ -30,12 +30,19 @@ from exam_service import (
     stream_openai_chat,
 )
 from schema import (
-    BLOOM_PROFILES,
     CANONICAL_SYSTEM_PROMPT,
     EDUCATION_LEVELS,
     QUESTION_FORMATS,
     build_user_prompt,
     expected_mcq_option_count,
+)
+
+_UI_BLOOM_PROFILES: tuple[str, ...] = (
+    "C1-C2",
+    "C3-C4",
+    "C1-C4",
+    "C4-C5",
+    "C1-C5",
 )
 
 # Design Read (antislop): academic print-room style for lecturers and students.
@@ -237,6 +244,18 @@ def _merge_bloom_format_guidance(
             "Tempatkan soal C5-C6 pada Essay atau Studi Kasus, dan jaga Pilihan Ganda di C1-C4."
             if language == "id"
             else "Place C5-C6 items in Essay or Case Study questions and keep MCQs at C1-C4."
+        )
+    elif question_format == "Mixed" and bloom_profile in ("C4-C5", "C1-C5"):
+        extra = (
+            "Tempatkan soal C5 pada Essay atau Studi Kasus, jaga Pilihan Ganda di C1-C4, dan jangan buat soal C6."
+            if language == "id"
+            else "Place C5 items in Essay or Case Study questions, keep MCQs at C1-C4, and do not include C6."
+        )
+    elif bloom_profile in ("C4-C5", "C1-C5"):
+        extra = (
+            "Batasi tingkat kognitif maksimal sampai C5; jangan buat soal C6."
+            if language == "id"
+            else "Cap cognitive level at C5; do not include C6."
         )
 
     parts = [p.strip() for p in (custom_instructions, extra) if p and p.strip()]
@@ -558,19 +577,18 @@ def _render_exam_form() -> dict[str, Any]:
         with col_bloom:
             bloom_profile = st.selectbox(
                 "Bloom Profile",
-                options=BLOOM_PROFILES,
-                index=BLOOM_PROFILES.index("C1-C6"),
+                options=_UI_BLOOM_PROFILES,
+                index=_UI_BLOOM_PROFILES.index("C1-C5"),
                 key="bloom_profile_select",
                 help=(
-                    "Bloom's Taxonomy (C1-C6) difficulty levels:\n\n"
+                    "Bloom's Taxonomy (C1-C5) difficulty levels:\n\n"
                     "- **C1 (Remember):** Recall facts, definitions, or rules.\n"
                     "- **C2 (Understand):** Explain ideas or classify concepts without calculation.\n"
                     "- **C3 (Apply):** Solve problems using formulas or procedures.\n"
                     "- **C4 (Analyze):** Compare mechanisms, trace code, or diagnose errors.\n"
-                    "- **C5 (Evaluate):** Judge trade-offs, critique claims, or justify a choice.\n"
-                    "- **C6 (Create):** Design or synthesize a new solution (Essay or Case Study only).\n\n"
+                    "- **C5 (Evaluate):** Judge trade-offs, critique claims, or justify a choice.\n\n"
                     "Profiles: C1-C2 (recall), C3-C4 (apply/analyze), "
-                    "C5-C6 (evaluate/create), C4-C6 (upper levels), C1-C6 (full mix)."
+                    "C1-C4 (standard mix), C4-C5 (analyze/evaluate), C1-C5 (full mix)."
                 ),
             )
 
@@ -594,7 +612,7 @@ def _render_exam_form() -> dict[str, Any]:
                 "Show Bloom labels on Student Sheet",
                 value=False,
                 key="show_bloom_checkbox",
-                help="Leave off for student exams. Turn on only to print [C1] to [C6] tags on questions.",
+                help="Leave off for student exams. Turn on only to print [C1] to [C5] tags on questions.",
             )
 
         st.markdown(
